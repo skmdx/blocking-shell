@@ -45,6 +45,23 @@ def startup_environment() -> dict[str, str]:
     return env
 
 
+_UNIX_PATH_MAX = 107
+
+
+def _runtime_tmp_root(scratch_root: Path) -> tuple[Path, bool]:
+    volatile = scratch_root / 'volatile'
+    probe_sock = volatile / ('blocking-shell-' + 'x' * 8) / 'control.sock'
+    if (
+        not volatile.is_symlink()
+        and volatile.is_dir()
+        and os.path.ismount(volatile)
+        and os.access(volatile, os.W_OK | os.X_OK)
+        and len(os.fsencode(probe_sock)) <= _UNIX_PATH_MAX
+    ):
+        return volatile, True
+    return scratch_root, False
+
+
 async def control(environment: dict[str, str], *args: str) -> tuple[int, str]:
     proc = await asyncio.create_subprocess_exec(
         'systemctl', '--user', *args, env=environment,
@@ -110,7 +127,10 @@ class ShellSession:
         if bash is None:
             raise ValueError('Bash is required')
         root = ScratchSpace().root
-        self.runtime = Path(tempfile.mkdtemp(prefix='blocking-shell-', dir=root))
+        runtime_root, volatile_tmp = _runtime_tmp_root(root)
+        if volatile_tmp:
+            self.env.setdefault('TMPDIR', str(runtime_root))
+        self.runtime = Path(tempfile.mkdtemp(prefix='blocking-shell-', dir=runtime_root))
         self.unit = 'blocking-shell-' + uuid.uuid4().hex + '.service'
         driver = self.runtime / 'driver.bash'
         driver.write_text(DRIVER)
