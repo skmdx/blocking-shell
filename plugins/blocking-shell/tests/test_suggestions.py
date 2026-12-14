@@ -53,7 +53,8 @@ async def main():
             third = await call(session, 'rerun')
             assert third['exit_code'] == 0 and 'suggestion' in third, third
             assert await call(session, 'result') == third
-            saved = json.loads(Path(third['result_path']).read_text())
+            third_detail = await call(session, 'result', dict(detail=True))
+            saved = json.loads(Path(third_detail['result_path']).read_text())
             assert saved['suggestion'] == third['suggestion']
             assert saved['memory_swap_max_bytes'] is None
             assert saved['accounting_error'] is None and saved['cleanup_error'] is None

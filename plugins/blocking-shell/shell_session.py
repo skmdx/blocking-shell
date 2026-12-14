@@ -102,6 +102,8 @@ class ShellSession:
         self.login = True
         self.memory_max_mib = 8192
         self.scratch_ref: str | None = None
+        self.reported_workdir: str | None = None
+        self.reported_scratch_ref: str | None = None
         self.lost: str | None = None
         self.unit: str | None = None
         self.runtime: Path | None = None

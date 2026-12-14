@@ -39,16 +39,21 @@ async def check(root: Path, configured_work: bool, separate_scratch: bool, exist
             assert {tool.name for tool in (await session.list_tools()).tools} == {
                 'run', 'rerun', 'result', 'reset'}
             assert work.is_dir() and scratch.is_dir()
-            await call(session, 'reset', dict(login=False))
+            reset_info = await call(session, 'reset', dict(login=False))
+            assert reset_info['workdir'] == str(work), reset_info
             first = await call(session, 'run', dict(cmd='n=1; echo "$PWD"'))
             assert first['exit_code'] == 0 and first['output_tail'] == str(work) + '\n', first
-            assert Path(first['log_path']).is_relative_to(scratch), first
+            assert 'workdir' not in first and 'scratch_ref' in first, first
+            first_detail = await call(session, 'result', dict(detail=True))
+            assert Path(first_detail['log_path']).is_relative_to(scratch), first_detail
             # Private driver storage must use the selected root too.
             assert len(list(scratch.glob('blocking-shell-*/driver.bash'))) == 1
             if separate_scratch:
                 assert not (work / 'tmp').exists()
             second = await call(session, 'run', dict(cmd='n=$((n+1)); echo "$n"'))
-            assert second['output_tail'] == '2\n' and second['pid'] == first['pid'], second
+            assert second['output_tail'] == '2\n' and 'workdir' not in second and 'scratch_ref' not in second, second
+            second_detail = await call(session, 'result', dict(detail=True))
+            assert second_detail['pid'] == first_detail['pid'], second_detail
             await call(session, 'run', dict(cmd='true', workdir=str(root / 'absent')), error=True)
             assert await call(session, 'result') == second
     assert not list(scratch.glob('blocking-shell-*')), 'runtime storage leaked'

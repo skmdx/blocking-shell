@@ -17,12 +17,15 @@ import anyio
 import tiktoken
 from pydantic import Field
 from mcp.server.fastmcp import Context, FastMCP
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from scratch_space import ScratchSpace
 from session_state import SessionState
 from shell_session import ShellSession, command_source, counter, metrics, snapshot
 
 DEFAULT_WORKDIR = Path(os.environ.get('CODEX_WORK', Path.home() / 'codex-work'))
+METRICS_ELAPSED_THRESHOLD = 5.0
+METRICS_CPU_THRESHOLD = 5.0
+METRICS_IO_THRESHOLD = 64 * 1024 * 1024
 sessions: dict[str, ShellSession] = {}
 terminating = False
 
@@ -48,7 +51,22 @@ max_token_bytes = max(map(len, encoding.token_byte_values()))
 def session_state(ctx: Context) -> SessionState:
     meta = ctx.request_context.meta
     values = meta.model_dump() if meta else {}
-    return SessionState(values.get('threadId', os.environ.get('CODEX_THREAD_ID')))
+    return SessionState(values.get('threadId', values.get(
+        'antigravity.google/conversation_id', os.environ.get('CODEX_THREAD_ID'))))
+
+
+def antigravity(ctx: Context) -> bool:
+    meta = ctx.request_context.meta
+    return meta is not None and 'antigravity.google/conversation_id' in meta.model_dump()
+
+
+def reply(ctx: Context, data: dict, error: bool = False) -> CallToolResult:
+    # Antigravity currently exposes only content to its model. Send the same
+    # payload once in the representation the calling host actually consumes.
+    if antigravity(ctx):
+        return CallToolResult(content=[TextContent(type='text', text=json.dumps(
+            data, ensure_ascii=False, separators=(',', ':')))], isError=error)
+    return CallToolResult(content=[], structuredContent=data, isError=error)
 
 
 def output_tail(log: Path, budget: int) -> tuple[str, int, bool]:
@@ -74,18 +92,60 @@ def output_tail(log: Path, budget: int) -> tuple[str, int, bool]:
 
 
 
-def summarize(data: dict) -> dict:
-    keys = ('run_ref', 'state', 'status', 'exit_code', 'elapsed_seconds',
-            'cpu_seconds', 'session_memory_peak_bytes', 'io_read_bytes', 'io_write_bytes',
-            'output_tail', 'output_truncated', 'log_path', 'result_path',
-            'scratch_ref', 'unit', 'pid', 'workdir')
-    summary = {key: data[key] for key in keys if key in data}
+def rounded_cpu(value: float | None) -> float | None:
+    return round(value, 3) if value is not None else None
+
+
+def include_metrics(data: dict) -> bool:
+    if data.get('state_lost') or data.get('status') == 'timeout' or data.get('accounting_error'):
+        return True
+    if (data.get('elapsed_seconds') or 0) >= METRICS_ELAPSED_THRESHOLD:
+        return True
+    if (data.get('cpu_seconds') or 0) >= METRICS_CPU_THRESHOLD:
+        return True
+    io_total = (data.get('io_read_bytes') or 0) + (data.get('io_write_bytes') or 0)
+    return io_total >= METRICS_IO_THRESHOLD
+
+
+def summarize(data: dict, detail: bool = False) -> dict:
+    summary: dict = {'run_ref': data['run_ref']}
+    if detail or data.get('status') != 'completed':
+        summary['status'] = data['status']
+    if data.get('exit_code') is not None:
+        summary['exit_code'] = data['exit_code']
+    if data.get('output_tail'):
+        summary['output_tail'] = data['output_tail']
+    if data.get('output_truncated'):
+        summary['output_truncated'] = True
+    if detail or data.get('workdir_changed', True):
+        if 'workdir' in data:
+            summary['workdir'] = data['workdir']
+    if detail or data.get('scratch_changed', True):
+        if 'scratch_ref' in data:
+            summary['scratch_ref'] = data['scratch_ref']
+    if detail or data.get('output_truncated'):
+        if 'log_path' in data:
+            summary['log_path'] = data['log_path']
+    if detail:
+        for key in ('result_path', 'unit', 'pid'):
+            if key in data:
+                summary[key] = data[key]
+    if detail or include_metrics(data):
+        if 'elapsed_seconds' in data:
+            summary['elapsed_seconds'] = data['elapsed_seconds']
+        if 'cpu_seconds' in data:
+            summary['cpu_seconds'] = rounded_cpu(data['cpu_seconds'])
+        for key in ('session_memory_peak_bytes', 'io_read_bytes', 'io_write_bytes'):
+            if key in data:
+                summary[key] = data[key]
     for key in ('state_lost', 'accounting_error', 'cleanup_error', 'suggestion'):
         if data.get(key):
             summary[key] = data[key]
-    if data['status'] != 'completed' or data.get('state_lost'):
-        summary.update(unit_result=data.get('unit_result'),
-                       systemd_log_path=data.get('systemd_log_path'))
+    if detail or data.get('state_lost'):
+        if data.get('unit_result') is not None:
+            summary['unit_result'] = data['unit_result']
+        if data.get('systemd_log_path'):
+            summary['systemd_log_path'] = data['systemd_log_path']
     return summary
 
 
@@ -115,7 +175,7 @@ def default_scratch(shell: ShellSession, state: SessionState) -> str:
     return reference
 
 
-@mcp.tool(structured_output=False, annotations=ToolAnnotations(destructiveHint=True, openWorldHint=True))
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, openWorldHint=True))
 async def run(
     cmd: Annotated[str, Field(description="Bash code; variables, exports, functions and cd persist.")],
     ctx: Context,
@@ -129,16 +189,20 @@ async def run(
         description="Foreground execution deadline; default six hours.")] = 21600,
     memory_max_mib: Annotated[int | None, Field(ge=1, strict=True,
         description="Persistent shell and descendants' limit; initially 8192 MiB, then retained.")] = None,
-) -> dict:
+) -> CallToolResult:
     """Run Bash and wait for completion. Usually pass only cmd.
 
     One noninteractive Bash per conversation; calls serialize. Startup files and
     BASH_ENV run once. Use export, source, cd, unset, declare -p and declare -f
     directly. Default cwd is CODEX_WORK or ~/codex-work. No stdin or PTY.
-    Returns bounded output, saved logs and CPU/IO deltas; memory peak covers the
-    whole shell session. Timeout/cancellation/OOM/exit lose state: call reset.
-    Server restart loses shell state; compaction retains it while the server lives.
-    Use result after lost responses, Scratch delete when logs are no longer needed.
+    Returns compact structured output: omitted status means completed, omitted
+    output_tail/output_truncated mean empty/complete output, workdir and
+    scratch_ref appear on first use or change, log_path appears on truncation,
+    and CPU/IO/memory/elapsed metrics attach on long/heavy/lost runs. Full logs
+    and result.json stay on disk; use result(detail=true) for paths, unit, pid
+    and metrics on short runs. Timeout/cancellation/OOM/exit lose state: call
+    reset. Server restart loses shell state; compaction retains it while the
+    server lives. Use result after lost responses, Scratch delete when done.
     """
     if '\0' in cmd:
         raise ValueError('cmd must not contain NUL')
@@ -177,7 +241,7 @@ async def run(
                 data: dict = dict(run_ref=out.name.removeprefix('blocking-shell-'),
                             state='finished', scratch_ref=ref, unit=shell.unit,
                             log_path=str(log), result_path=str(out / 'result.json'),
-                            systemd_log_path=str(out / 'systemd.log'), arguments=arguments)
+                            systemd_log_path=None, arguments=arguments)
                 status, exit_code, lost = 'completed', None, None
                 try:
                     await shell.arm_deadline(timeout_seconds)
@@ -214,17 +278,23 @@ async def run(
                         if lost:
                             assert shell.runtime is not None
                             shell.lost = lost
-                            (out / 'systemd.log').write_text(
+                            systemd_log = out / 'systemd.log'
+                            systemd_log.write_text(
                                 (shell.runtime / 'systemd.log').read_text() +
                                 (shell.runtime / 'startup.log').read_text() +
                                 json.dumps(after, indent=2))
+                            data['systemd_log_path'] = str(systemd_log)
                             cleanup_error = await shell.close() or cleanup_error
                         tail, count, truncated = output_tail(log, max_output_tokens)
+                        current_workdir = str(shell.workdir)
                         data.update(status=status, exit_code=exit_code, state_lost=lost,
                                     elapsed_seconds=round(time.monotonic() - started, 3),
                                     **metrics(before, after), output_tail=tail,
                                     output_tokens=count, output_truncated=truncated,
-                                    workdir=str(shell.workdir), accounting_error=accounting_error,
+                                    workdir=current_workdir,
+                                    workdir_changed=current_workdir != shell.reported_workdir,
+                                    scratch_changed=ref != shell.reported_scratch_ref,
+                                    accounting_error=accounting_error,
                                     cleanup_error=cleanup_error, unit_result=after.get('Result'),
                                     properties=after, timeout_seconds=timeout_seconds,
                                     memory_max_bytes=counter(after, 'MemoryMax'),
@@ -235,16 +305,25 @@ async def run(
                         pending = out / 'result.pending'
                         pending.write_text(json.dumps(data, ensure_ascii=False, indent=2))
                         pending.replace(out / 'result.json')
-                return summarize(data)
+                shell.reported_workdir = str(shell.workdir)
+                shell.reported_scratch_ref = ref
+                return reply(ctx, summarize(data))
 
 
-@mcp.tool(structured_output=False, annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
-async def result(ctx: Context, run_ref: str | None = None) -> dict:
-    """Recover a result without rerunning; omit run_ref for the last accepted call.
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+async def result(
+    ctx: Context,
+    run_ref: str | None = None,
+    detail: Annotated[bool, Field(
+        description="Include full paths, unit, pid, workdir, scratch_ref and resource metrics.")] = False,
+) -> CallToolResult:
+    """Recover a result or fetch full metadata; omit run_ref for the last accepted call.
 
-    Finished results match run. Otherwise state is running, unknown or expired.
-    History survives server restart; missing logs or ownership never imply success.
-    Use after transport failure, not for routine polling.
+    Finished results match run by default; pass detail=true for result_path,
+    log_path, unit, pid, workdir, scratch_ref and resource metrics. Unfinished
+    or missing runs set state to running, unknown or expired. History survives
+    server restart; missing logs or ownership never imply success. Use after
+    transport failure or when detailed metadata is needed, not for polling.
     """
     record = session_state(ctx).execution(run_ref)
     reference = record['run_ref']
@@ -253,9 +332,9 @@ async def result(ctx: Context, run_ref: str | None = None) -> dict:
             out = logs / ('blocking-shell-' + reference)
             saved = out / 'result.json'
             if not out.is_dir():
-                return dict(run_ref=reference, state='expired')
+                return reply(ctx, dict(run_ref=reference, state='expired'))
             if saved.exists():
-                return summarize(json.loads(saved.read_text()))
+                return reply(ctx, summarize(json.loads(saved.read_text()), detail=detail))
             with (out / 'active.lock').open('rb') as owner:
                 try:
                     fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -264,28 +343,39 @@ async def result(ctx: Context, run_ref: str | None = None) -> dict:
                 else:
                     active = False
             if not active:
-                return dict(run_ref=reference, state='unknown',
-                            reason='No saved result and no active request owner')
+                return reply(ctx, dict(run_ref=reference, state='unknown',
+                                       reason='No saved result and no active request owner'))
             after, error = await snapshot(dict(os.environ), record['unit'])
             if saved.exists():
-                return summarize(json.loads(saved.read_text()))
+                return reply(ctx, summarize(json.loads(saved.read_text()), detail=detail))
             tail, _, truncated = output_tail(out / 'output.log',
                 record.get('arguments', {}).get('max_output_tokens', 1000))
-            data = dict(run_ref=reference, state='running', unit=record['unit'],
-                        **metrics(record.get('before', {}), after),
-                        elapsed_seconds=round(time.monotonic() - record['started'], 3)
-                            if record.get('started') is not None else None,
-                        output_tail=tail, output_truncated=truncated,
-                        log_path=str(out / 'output.log'), result_path=str(saved))
+            measured = metrics(record.get('before', {}), after)
+            data: dict = dict(run_ref=reference, state='running')
+            if record.get('started') is not None:
+                data['elapsed_seconds'] = round(time.monotonic() - record['started'], 3)
+            data['cpu_seconds'] = rounded_cpu(measured['cpu_seconds'])
+            data['session_memory_peak_bytes'] = measured['session_memory_peak_bytes']
+            data['io_read_bytes'] = measured['io_read_bytes']
+            data['io_write_bytes'] = measured['io_write_bytes']
+            if tail:
+                data['output_tail'] = tail
+            if truncated:
+                data['output_truncated'] = True
+            if detail or truncated:
+                data['log_path'] = str(out / 'output.log')
+            if detail:
+                data.update(result_path=str(saved), scratch_ref=record['scratch_ref'],
+                            unit=record['unit'], pid=measured['pid'])
             if error:
                 data['accounting_error'] = error
-            return data
+            return reply(ctx, data)
     except (ValueError, FileNotFoundError):
-        return dict(run_ref=reference, state='expired')
+        return reply(ctx, dict(run_ref=reference, state='expired'))
 
 
-@mcp.tool(structured_output=False, annotations=ToolAnnotations(destructiveHint=True, openWorldHint=True))
-async def rerun(ctx: Context, run_ref: str | None = None, scratch_ref: str | None = None) -> dict:
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, openWorldHint=True))
+async def rerun(ctx: Context, run_ref: str | None = None, scratch_ref: str | None = None) -> CallToolResult:
     """Repeat the last or selected command in current Bash state, with fresh logs.
 
     Saved cmd and run settings survive server restart. Repeats side effects.
@@ -303,13 +393,13 @@ async def rerun(ctx: Context, run_ref: str | None = None, scratch_ref: str | Non
     return await run(ctx=ctx, **arguments)
 
 
-@mcp.tool(structured_output=False, annotations=ToolAnnotations(destructiveHint=True, openWorldHint=False))
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, openWorldHint=False))
 async def reset(
     ctx: Context,
     workdir: str | None = None,
     login: bool | None = None,
     memory_max_mib: Annotated[int | None, Field(ge=1, strict=True)] = None,
-) -> dict:
+) -> CallToolResult:
     """Restart this conversation's Bash and stop its descendants; discard live state.
 
     Omitted settings retain cwd, login choice and memory limit (initially true,
@@ -342,14 +432,15 @@ async def reset(
             with anyio.CancelScope(shield=True):
                 await shell.close()
             raise
-        data = dict(workdir=str(shell.workdir), pid=shell.pid, unit=shell.unit,
-                    login=shell.login, memory_max_mib=shell.memory_max_mib)
+        shell.reported_workdir = str(shell.workdir)
+        data: dict = dict(workdir=str(shell.workdir), login=shell.login,
+                          memory_max_mib=shell.memory_max_mib)
         if previous:
             data['previous_io_read_bytes'] = counter(previous, 'IOReadBytes')
             data['previous_io_write_bytes'] = counter(previous, 'IOWriteBytes')
         if accounting_error:
             data['accounting_error'] = accounting_error
-        return data
+        return reply(ctx, data)
 
 
 async def serve():

@@ -15,7 +15,7 @@ import tempfile
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.shared.exceptions import McpError
-from mcp.types import CancelledNotification, CancelledNotificationParams, ClientNotification
+from mcp.types import CancelledNotification, CancelledNotificationParams, ClientNotification, TextContent
 
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN))
@@ -25,7 +25,10 @@ from scratch_space import ScratchSpace
 async def call(session, name, arguments=None, owner='one', error=False):
     value = await session.call_tool(name, arguments or {}, meta={'threadId': owner})
     assert bool(value.isError) == error, value
-    return value if error else json.loads(value.content[0].text)
+    if error:
+        return value
+    assert value.content == [] and value.structuredContent is not None, value
+    return value.structuredContent
 
 
 async def main():
@@ -54,7 +57,9 @@ async def main():
             tools = (await s.list_tools()).tools
             assert {t.name for t in tools} == {'run', 'rerun', 'result', 'reset'}
             assert next(t for t in tools if t.name == 'run').inputSchema['required'] == ['cmd']
-            await call(s, 'reset', dict(login=False))
+            reset_info = await call(s, 'reset', dict(login=False))
+            assert reset_info['workdir'] == directory and reset_info['login'] is False
+            assert 'unit' not in reset_info and 'pid' not in reset_info, reset_info
             source = root / 'setup.bash'
             source.write_text('from_source=loaded\n')
             command = ('v=41; export EXPORTED=ok; f(){ echo function; }; '
@@ -64,19 +69,36 @@ async def main():
                        'printf "%s\\n" "$startup_count"')
             a = await call(s, 'run', dict(cmd=command))
             assert a['exit_code'] == 0 and a['output_tail'] == '1\n', a
+            assert a['workdir'] == str(root / 'sub') and 'scratch_ref' in a, a
+            assert not ({'state', 'status', 'output_truncated', 'log_path', 'result_path',
+                         'unit', 'pid', 'elapsed_seconds', 'cpu_seconds',
+                         'session_memory_peak_bytes', 'io_read_bytes', 'io_write_bytes'} & a.keys()), a
             b = await call(s, 'run', dict(cmd='v=$((v+1)); echo "$v:$EXPORTED:$from_source:$1:$2:$startup_count"; f; hi; umask; shopt -q nullglob'))
             assert b['output_tail'] == '42:ok:loaded:first:second:1\nfunction\nalias\n0027\n', b
-            assert b['pid'] == a['pid'] and b['unit'] == a['unit'] and b['scratch_ref'] == a['scratch_ref']
-            assert b['workdir'] == str(root / 'sub')
-            assert 'memory_peak_bytes' not in b and b['session_memory_peak_bytes'] > 0
-            assert b['cpu_seconds'] is not None and b['io_write_bytes'] is not None
+            assert set(b.keys()) == {'run_ref', 'exit_code', 'output_tail'}, b
             assert await call(s, 'result') == b
+            a_detail = await call(s, 'result', dict(run_ref=a['run_ref'], detail=True))
+            b_detail = await call(s, 'result', dict(detail=True))
+            assert b_detail['status'] == 'completed' and b_detail['pid'] == a_detail['pid']
+            assert b_detail['unit'] == a_detail['unit'] and b_detail['scratch_ref'] == a['scratch_ref']
+            assert b_detail['workdir'] == str(root / 'sub')
+            assert 'memory_peak_bytes' not in b_detail and b_detail['session_memory_peak_bytes'] > 0
+            assert b_detail['cpu_seconds'] is not None and b_detail['io_write_bytes'] is not None
+            assert Path(b_detail['log_path']).is_file() and Path(b_detail['result_path']).is_file()
             c = await call(s, 'run', dict(cmd='false'))
-            assert c['exit_code'] == 1 and 'state_lost' not in c, c
+            assert set(c.keys()) == {'run_ref', 'status', 'exit_code'}, c
+            assert c['status'] == 'failed' and c['exit_code'] == 1, c
             c = await call(s, 'run', dict(cmd='echo "$v"; printf err >&2; cat <<\'EOF\'\n日本語\nEOF'))
             assert c['output_tail'] == '42\nerr日本語\n', c
             other = await call(s, 'run', dict(cmd='echo "${v-unset}"'), owner='two')
-            assert other['output_tail'] == 'unset\n' and other['pid'] != a['pid']
+            other_detail = await call(s, 'result', dict(detail=True), owner='two')
+            assert other['output_tail'] == 'unset\n' and other_detail['pid'] != a_detail['pid']
+            ag_raw = await s.call_tool('run', dict(cmd='echo ag'),
+                                       meta={'antigravity.google/conversation_id': 'ag-one'})
+            assert not ag_raw.isError and ag_raw.structuredContent is None and len(ag_raw.content) == 1
+            assert isinstance(ag_raw.content[0], TextContent)
+            ag_text = ag_raw.content[0].text
+            assert '\n' not in ag_text and json.loads(ag_text)['output_tail'] == 'ag\n'
             increment = await call(s, 'run', dict(cmd='v=$((v+1)); echo "$v"'))
             assert increment['output_tail'] == '43\n'
             again = await call(s, 'rerun')
@@ -87,7 +109,7 @@ async def main():
             assert again['output_tail'] == '45\n'
             before = again
             task = asyncio.create_task(call(s, 'run', dict(cmd='echo busy > "$SCRATCH_DIR/ready"; sleep 1; echo done')))
-            ready = Path(a['log_path']).parent.parent / 'ready'
+            ready = Path(a_detail['log_path']).parent.parent / 'ready'
             for _ in range(200):
                 if ready.exists():
                     break
@@ -95,28 +117,40 @@ async def main():
             assert ready.exists()
             active = await call(s, 'result')
             assert active['state'] == 'running' and 'exit_code' not in active, active
+            assert 'unit' not in active and 'pid' not in active and 'result_path' not in active, active
             assert space.delete([a['scratch_ref']])['skipped_active'] == [a['scratch_ref']]
             assert await call(s, 'result', dict(run_ref=before['run_ref'])) == before
             queued = asyncio.create_task(call(s, 'run', dict(cmd='echo serialized')))
             first, second = await asyncio.gather(task, queued)
             assert first['output_tail'] == 'done\n' and second['output_tail'] == 'serialized\n'
             large = await call(s, 'run', dict(cmd="python3 -c 'print(\"日本語🐍\"*10000)'", max_output_tokens=8))
-            assert large['output_truncated'] and len(Path(large['log_path']).read_text()) > 10000
-            saved = json.loads(Path(large['result_path']).read_text())
+            assert large['output_truncated'] and 'result_path' not in large and len(Path(large['log_path']).read_text()) > 10000
+            large_detail = await call(s, 'result', dict(detail=True))
+            saved = json.loads(Path(large_detail['result_path']).read_text())
             assert saved['output_tokens'] <= 8 and '�' not in large['output_tail']
+            assert saved['systemd_log_path'] is None
+            slow = await call(s, 'run', dict(cmd='sleep 5.1; echo slow'))
+            assert slow['output_tail'] == 'slow\n' and slow['elapsed_seconds'] >= 5.0, slow
+            assert slow['cpu_seconds'] is not None and slow['session_memory_peak_bytes'] > 0, slow
+            assert slow['io_read_bytes'] is not None and slow['io_write_bytes'] is not None, slow
+            assert not ({'unit', 'pid', 'log_path', 'result_path', 'workdir', 'scratch_ref'} & slow.keys()), slow
+            assert await call(s, 'result') == slow
             timed = await call(s, 'run', dict(cmd='echo started; (sleep 3; touch escaped) & wait', timeout_seconds=1))
-            assert timed['status'] == 'timeout' and timed['state_lost'], timed
+            assert timed['status'] == 'timeout' and timed['state_lost'] and 'elapsed_seconds' in timed, timed
+            assert Path(timed['systemd_log_path']).is_file(), timed
             await call(s, 'run', dict(cmd='true'), error=True)
             assert await call(s, 'result') == timed
             await call(s, 'reset')
             fresh = await call(s, 'run', dict(cmd='echo "${v-unset}:$startup_count"'))
             assert fresh['output_tail'] == 'unset:1\n', fresh
-            assert fresh['pid'] != a['pid']
+            assert 'workdir' not in fresh and 'scratch_ref' not in fresh, fresh
+            fresh_detail = await call(s, 'result', dict(detail=True))
+            assert fresh_detail['pid'] != a_detail['pid']
             dead = await call(s, 'run', dict(cmd='exit 7'))
             assert dead['state_lost'] and dead['exit_code'] == 7, dead
             await call(s, 'reset')
             dead = await call(s, 'run', dict(cmd='set -e; false; echo unreachable'))
-            assert dead['state_lost'] and dead['exit_code'] == 1 and not dead['output_tail'], dead
+            assert dead['state_lost'] and dead['exit_code'] == 1 and 'output_tail' not in dead, dead
             await call(s, 'reset')
             start = await call(s, 'run', dict(cmd='sleep 60 & echo "$!"'))
             child = int(start['output_tail'])
@@ -129,7 +163,7 @@ async def main():
                     "python3 -c 'a=bytearray(256*1024*1024)'; echo unreachable",
                 memory_max_mib=64))
             assert oom['state_lost'] and oom['unit_result'] == 'oom-kill', oom
-            assert 'unreachable' not in oom['output_tail'], oom
+            assert 'unreachable' not in oom.get('output_tail', ''), oom
             await call(s, 'reset', dict(memory_max_mib=8192))
             request_id = s._request_id
             task = asyncio.create_task(call(s, 'run', dict(cmd='sleep 60 & echo "$!" > cancel-ready; wait')))
@@ -160,11 +194,11 @@ async def main():
         async with connect() as s:
             assert await call(s, 'result') == retained
             repeat = await call(s, 'rerun')
-            assert repeat['output_tail'] == 'restart-history\n'
+            assert repeat['output_tail'] == 'restart-history\n' and repeat['workdir'] == directory, repeat
             space.delete([repeat['scratch_ref']])
             assert (await call(s, 'result'))['state'] == 'expired'
             new = await call(s, 'run', dict(cmd='echo new-storage'))
-            assert new['scratch_ref'] != repeat['scratch_ref']
+            assert new['scratch_ref'] != repeat['scratch_ref'] and 'workdir' not in new, new
         print('restart recovery, rerun, scratch expiry and shutdown: passed', flush=True)
 
 

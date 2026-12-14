@@ -27,12 +27,18 @@ An active execution holds a lease. Move cwd out of storage before deleting it.
 
 ## Assess and recover
 
-Check status and exit_code. Finished means final, not necessarily successful.
-Only read log_path or result_path when the returned tail leaves a question.
-Full output stays on disk. CPU/IO are cgroup deltas over the execution interval,
-including background jobs; session_memory_peak_bytes covers the entire Bash
-lifetime. Missing counters are null. Investigate accounting_error or cleanup_error
-before relying on measurements or cleanup.
+Responses use structuredContent (compact JSON text on text-only hosts).
+Omitted state means finished; omitted status means completed (check status and
+exit_code). Empty output_tail and false output_truncated are omitted; log_path
+appears only when output is truncated. workdir and scratch_ref appear on first
+use or change. CPU/IO/memory/elapsed metrics attach automatically on long or
+heavy runs (>=5s elapsed, >=5s CPU, or >=64 MiB IO) and on timeout, state_lost
+or accounting_error. Full output and result.json stay on disk; call
+result(detail=true) when paths, unit, pid or short-run metrics are needed.
+CPU/IO are cgroup deltas over the execution interval, including background jobs;
+session_memory_peak_bytes covers the entire Bash lifetime. Missing counters are
+null. Investigate accounting_error or cleanup_error before relying on
+measurements or cleanup.
 
 Normally retain the timeout and memory settings. Default timeout is six hours
 per call; initial memory limit is 8 GiB for Bash and descendants. A changed memory
@@ -45,9 +51,11 @@ omitted cwd/login/memory settings and all saved results. Invalid paths do not
 discard a live shell. Server restart loses Bash state; compaction alone does not.
 
 After a lost response, use result() before deciding to repeat side effects.
-Omit run_ref for the last accepted execution. Finished summaries match run;
-running, unknown and expired do not establish success. Use this for exceptional
-recovery, not polling. History survives server restart.
+Omit run_ref for the last accepted execution; pass detail=true to fetch
+log_path, result_path, unit, pid, workdir, scratch_ref and metrics. Finished
+summaries match run; running, unknown and expired set state and do not establish
+success. Use this for recovery or metadata lookup, not polling. History survives
+server restart.
 
 rerun() repeats the last accepted cmd and settings in current Bash state.
 Select earlier work with run_ref; replace deleted storage with scratch_ref.

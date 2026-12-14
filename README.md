@@ -36,7 +36,7 @@ aliasを使う場合は`shopt -s expand_aliases`を設定する。
 | --- | --- |
 | `run(cmd=...)` | 現在のBashで実行し、終了結果を返す |
 | `reset()` | 子孫プロセスを停止してBashを作り直す。履歴・ログは残る |
-| `result(run_ref=...)` | 保存結果を取得する。省略時は最後に受け付けた実行 |
+| `result(run_ref=..., detail=false)` | 保存結果を取得する。省略時は最後に受け付けた実行。`detail=true`で全パス・unit・pid・計測値を含める |
 | `rerun(run_ref=...)` | 保存したコマンドと条件を現在のBash状態で再実行する |
 
 `run`の`workdir`は実行前の明示的なcd。`scratch_ref`はログ保存先の指定で、
@@ -65,8 +65,13 @@ Bashの起動設定を変更する場合もresetを使う。省略したreset設
 MCPサーバーの再起動はBash状態を失う。会話の圧縮だけなら、サーバーが存続している限り保持する。
 削除済みのcwdからresetする場合は既存の`workdir`を指定する。
 
-`status`と`exit_code`を確認する。`state=finished`だけでは成功を意味しない。
-完全ログと詳細JSONは`log_path`・`result_path`に保存する。
+Codexへの応答はMCPの`structuredContent`に一度だけ置き、`content`は空にする（Antigravityなどテキスト専用ホストへはコンパクトJSONで返す）。
+完了済み応答では`state`を省略し、正常完了では`status`も省略する（失敗・タイムアウト・キャンセル時のみ`status`を返す）。
+空の`output_tail`と`output_truncated=false`は省略する。`workdir`と`scratch_ref`は初回と変更時のみ、`log_path`は出力省略時のみ返す。
+`unit`・`pid`・`result_path`は通常の応答から省き、`systemd_log_path`・`unit_result`は`state_lost`時のみ返す。
+リソース計測（`elapsed_seconds`・`cpu_seconds`・`session_memory_peak_bytes`・`io_read_bytes`・`io_write_bytes`）は、
+実行時間5秒以上・CPU 5秒以上・IO合計64 MiB以上、または`timeout`・`state_lost`・`accounting_error`発生時に自動添付する（`cpu_seconds`は応答では小数3桁丸め）。
+完全ログと詳細JSONは従来どおりディスク（`output.log`・`result.json`）へ保存し、短時間実行の計測値や`result_path`・`unit`・`pid`が必要な場合は`result(run_ref=..., detail=true)`で取得する。
 CPU・IOは実行区間のcgroupカウンタ差分で、並行するバックグラウンド処理も含む。
 `session_memory_peak_bytes`はBash起動からの累積ピーク。取得不能はnullであり、ゼロではない。
 `accounting_error`・`cleanup_error`があれば確認する。
@@ -77,8 +82,8 @@ CPU・IOは実行区間のcgroupカウンタ差分で、並行するバックグ
 タイムアウトには独立したsystemd timerも設定し、サーバーの強制終了後も停止期限を守る。
 強制終了時の結果確定やBash状態の復元は行わない。
 
-通信失敗時は再実行する前にresultを使う。確定済みならrunと同じ要約を返す。
-未確定はrunning、所有者も結果も失われた場合はunknown、ログ削除済みはexpired。
+通信失敗時は再実行する前にresultを使う。確定済みならrunと同じ要約を返し、detail=trueで完全なパス・識別子・計測値を含める。
+未確定はstate=running、所有者も結果も失われた場合はstate=unknown、ログ削除済みはstate=expiredを返す。
 履歴はサーバー再起動後も残る。rerunは副作用を繰り返すため、通常のrunと同じ実行許可が必要。
 
 共通の環境設定はCodexユーザー設定の`shell_environment_policy.set.BASH_ENV`を参照し、

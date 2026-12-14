@@ -28,14 +28,16 @@ def drop_response(server):
             assert child.stdout is not None
             for line in child.stdout:
                 message = json.loads(line)
-                content = message.get('result', {}).get('content', [])
-                if content and content[0].get('type') == 'text':
-                    try:
-                        result = json.loads(content[0]['text'])
-                    except json.JSONDecodeError:
-                        result = {}
-                    if 'run_ref' in result:
-                        return
+                result = message.get('result', {}).get('structuredContent')
+                if not isinstance(result, dict):
+                    content = message.get('result', {}).get('content', [])
+                    if content and content[0].get('type') == 'text':
+                        try:
+                            result = json.loads(content[0]['text'])
+                        except json.JSONDecodeError:
+                            result = {}
+                if isinstance(result, dict) and 'run_ref' in result:
+                    return
                 sys.stdout.buffer.write(line)
                 sys.stdout.buffer.flush()
         finally:
@@ -77,15 +79,18 @@ async def main():
         assert not list((root / 'tmp').glob('blocking-shell-*')), 'SIGTERM leaked runtime'
         async with connect() as s:
             recovered = await call(s, 'result')
-            assert recovered['state'] == 'finished' and recovered['exit_code'] == 0, recovered
+            assert 'state' not in recovered and recovered['exit_code'] == 0, recovered
             assert recovered['output_tail'] == 'complete\n'
+            assert recovered['workdir'] == directory and 'scratch_ref' in recovered, recovered
             assert (root / 'count').read_text() == 'once\n'
             task = asyncio.create_task(call(s, 'run', dict(
                 cmd='echo $$ > ready; sleep 60 & echo "$!" > child; wait', timeout_seconds=2)))
             async with asyncio.timeout(5):
                 while not (root / 'child').exists():
                     await asyncio.sleep(.01)
-            active = await call(s, 'result')
+            active_summary = await call(s, 'result')
+            assert active_summary['state'] == 'running' and 'pid' not in active_summary, active_summary
+            active = await call(s, 'result', dict(detail=True))
             child = int((root / 'child').read_text())
             os.kill(int(pidfile.read_text()), signal.SIGKILL)
             try:
