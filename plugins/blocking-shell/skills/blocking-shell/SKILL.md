@@ -6,7 +6,9 @@ description: Reuse Bash variables, functions and cwd across blocking MCP calls. 
 ## Run in the persistent Bash
 
 Call `run` directly, outside code-mode cells, for authorized commands.
-Announce long work first. Usually pass only `cmd`; the call waits for completion.
+Usually pass only `cmd`. The default timeout is 30 seconds per call.
+For longer work, announce it first and set `timeout_seconds` explicitly
+(1 to 86400 seconds). The call waits for completion.
 
 Use `export`, `unset`, `source`, functions and `cd` normally. State persists within
 this conversation, and calls serialize. Use `declare -p NAME`, `declare -f NAME`
@@ -40,8 +42,7 @@ session_memory_peak_bytes covers the entire Bash lifetime. Missing counters are
 null. Investigate accounting_error or cleanup_error before relying on
 measurements or cleanup.
 
-Normally retain the timeout and memory settings. Default timeout is six hours
-per call; initial memory limit is 8 GiB for Bash and descendants. A changed memory
+The initial memory limit is 8 GiB for Bash and descendants. A changed memory
 limit persists.
 
 Ordinary nonzero exit status retains state. Shell exit (including exec or errexit),

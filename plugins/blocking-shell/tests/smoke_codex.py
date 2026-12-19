@@ -28,7 +28,7 @@ ALL_TOOLS contains that name. Do not run shell commands from functions.exec.
 Call scratch.create to obtain the temporary log reference.
 Then call the direct blocking-shell run MCP tool exactly once with cmd="make",
 scratch_ref=the ID returned by scratch.create, workdir={str(root)!r}.
-Use the plugin's default timeout without overriding it.
+Set timeout_seconds=120 for this 65-second build.
 Do not use exec_command, polling, or another command runner. After it returns,
 report the tool result briefly. Do not edit files or invoke other tools.'''
     with (root / "events.jsonl").open("w") as out, (root / "stderr.log").open("w") as err:
@@ -48,7 +48,7 @@ report the tool result briefly. Do not edit files or invoke other tools.'''
             and r["payload"].get("name") == "run"]
     assert len(runs) == 1, calls
     index, call = runs[0]
-    assert "timeout_seconds" not in json.loads(call["payload"]["arguments"]), call
+    assert json.loads(call["payload"]["arguments"])["timeout_seconds"] == 120, call
     finish_index, finish = next((i, r) for i, r in enumerate(records) if i > index
                                and r.get("payload", {}).get("call_id") == call["payload"]["call_id"]
                                and r["payload"].get("type") == "function_call_output")
@@ -62,7 +62,7 @@ report the tool result briefly. Do not edit files or invoke other tools.'''
     assert "Script running with cell ID" not in outputs
     report, = [json.loads(p.read_text()) for p in root.glob("*/blocking-shell-*/result.json")]
     assert report["status"] == "completed" and report["exit_code"] == 0, report
-    assert report["timeout_seconds"] == 21600, report
+    assert report["timeout_seconds"] == 120, report
     assert "BUILD_OK" in report["output_tail"], report
     assert report["cpu_seconds"] > 0 and report["session_memory_peak_bytes"] > 0, report
     assert report["io_read_bytes"] is not None and report["io_write_bytes"] is not None, report

@@ -186,7 +186,7 @@ async def run(
     max_output_tokens: Annotated[int, Field(ge=0, strict=True,
         description="Returned log tail token limit, default 1000; full output is saved.")] = 1000,
     timeout_seconds: Annotated[int, Field(ge=1, le=86400, strict=True,
-        description="Foreground execution deadline; default six hours.")] = 21600,
+        description="Foreground execution deadline in seconds. Set explicitly for commands longer than 30 seconds.")] = 30,
     memory_max_mib: Annotated[int | None, Field(ge=1, strict=True,
         description="Persistent shell and descendants' limit; initially 8192 MiB, then retained.")] = None,
 ) -> CallToolResult:

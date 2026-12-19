@@ -27,7 +27,7 @@ import tiktoken
 
 OUTPUT = re.compile(r"(?P<key>--(?:basetemp|junitxml))=[^\s]+")
 LIMITS = {"shell": None, "login": True, "memory_max_mib": 8192,
-          "timeout_seconds": 21600, "workdir": None}
+          "timeout_seconds": 30, "workdir": None}
 
 
 def serialize(value):

@@ -19,7 +19,8 @@ codex plugin add blocking-shell@blocking-shell
 
 ## 使い方
 
-通常は`run(cmd=...)`だけでよい。
+通常は`run(cmd=...)`だけでよい。30秒を超える処理では
+`run(cmd="make", timeout_seconds=600)`のように実行ごとに制限時間を指定する。
 
 ```text
 run(cmd="export MODE=debug; n=0; step(){ n=$((n+1)); echo \"$MODE:$n\"; }")
@@ -52,7 +53,7 @@ Bashの内部通信領域もこのルートを使い、`SCRATCH_ROOT`指定時�
 | 設定 | 既定値・動作 |
 | --- | --- |
 | 初期作業ディレクトリ | `CODEX_WORK`、未指定なら`~/codex-work` |
-| `timeout_seconds` | 呼び出しごとに6時間。1〜86400秒 |
+| `timeout_seconds` | 呼び出しごとに30秒。1〜86400秒 |
 | `memory_max_mib` | Bashと子孫全体で初期8 GiB。変更後は保持。swapはホスト設定に従う |
 | `max_output_tokens` | ログ末尾1000トークン。メタデータは含まない |
 | `reset(login=false)` | login startupを省略。既定はtrue。BASH_ENVはいずれでも読む |

@@ -56,7 +56,9 @@ async def main():
         async with connect() as s:
             tools = (await s.list_tools()).tools
             assert {t.name for t in tools} == {'run', 'rerun', 'result', 'reset'}
-            assert next(t for t in tools if t.name == 'run').inputSchema['required'] == ['cmd']
+            schema = next(t for t in tools if t.name == 'run').inputSchema
+            assert schema['required'] == ['cmd']
+            assert schema['properties']['timeout_seconds']['default'] == 30
             reset_info = await call(s, 'reset', dict(login=False))
             assert reset_info['workdir'] == directory and reset_info['login'] is False
             assert 'unit' not in reset_info and 'pid' not in reset_info, reset_info
@@ -85,6 +87,7 @@ async def main():
             assert 'memory_peak_bytes' not in b_detail and b_detail['session_memory_peak_bytes'] > 0
             assert b_detail['cpu_seconds'] is not None and b_detail['io_write_bytes'] is not None
             assert Path(b_detail['log_path']).is_file() and Path(b_detail['result_path']).is_file()
+            assert json.loads(Path(b_detail['result_path']).read_text())['timeout_seconds'] == 30
             c = await call(s, 'run', dict(cmd='false'))
             assert set(c.keys()) == {'run_ref', 'status', 'exit_code'}, c
             assert c['status'] == 'failed' and c['exit_code'] == 1, c
