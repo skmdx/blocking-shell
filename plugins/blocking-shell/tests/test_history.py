@@ -29,5 +29,5 @@ with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, BLOCKING
     assert result.name == 'blocking-shell-new-ref'
     assert state.execution(None)['run_ref'] == 'new-ref'
     assert state.execution('old-ref')['arguments']['cmd'] == 'old'
-    assert state.command()['cmd'] == 'new'
+    assert state.command() == {'cmd': 'new'}
 print('durable ID collision avoidance and atomic acceptance: passed')

@@ -21,8 +21,10 @@ startup; reset rereads them. Use `reset(login=false)` to skip login files.
 There is no environment or bashrc registration API.
 The initial cwd and scratch root are created if missing; explicit workdir must exist.
 
-Scratch storage is automatic and reused. Pass `scratch_ref` only to select a
-specific existing Scratch directory. `SCRATCH_DIR` is exported on every call;
+Pass `scratch_ref` once to select existing storage or switch directories.
+Omit it on later `run` calls in this conversation, even after `reset` or a server restart.
+Without a selection or after deletion, `run` creates storage automatically.
+`SCRATCH_DIR` is exported on every call.
 `workdir="$SCRATCH_DIR"` and its subdirectories are supported.
 Use the returned scratch_ref with Scratch delete when logs are no longer needed.
 An active execution holds a lease. Move cwd out of storage before deleting it.
@@ -59,7 +61,8 @@ success. Use this for recovery or metadata lookup, not polling. History survives
 server restart.
 
 rerun() repeats the last accepted cmd and settings in current Bash state.
-Select earlier work with run_ref; replace deleted storage with scratch_ref.
+Select earlier work with run_ref. It reuses the saved scratch_ref unless
+overridden. Subsequent run calls use the directory chosen by rerun.
 It repeats side effects and requires the same authorization as run.
 An optional suggestion about repeated long commands is advisory.
 

@@ -40,10 +40,14 @@ aliasを使う場合は`shopt -s expand_aliases`を設定する。
 | `result(run_ref=..., detail=false)` | 保存結果を取得する。省略時は最後に受け付けた実行。`detail=true`で全パス・unit・pid・計測値を含める |
 | `rerun(run_ref=...)` | 保存したコマンドと条件を現在のBash状態で再実行する |
 
-`run`の`workdir`は実行前の明示的なcd。`scratch_ref`はログ保存先の指定で、
-省略すると自動作成した保存先を再利用する。選択先は毎回`SCRATCH_DIR`としてexportする。
-`workdir="$SCRATCH_DIR"`とその配下も指定できる。結果の`scratch_ref`はScratchへ渡せる。
-保存先が不要になったら削除する。実行中はleaseにより削除を防ぐ。
+既存のScratchを使う場合は、最初の`run`と保存先を切り替えるときだけ`scratch_ref`を指定する。
+`run`で省略すると、同じ会話で最後に受け付けた実行の保存先を再利用する。`reset`やサーバー再起動後も同様。
+初回の省略時や保存先の削除後は新しい保存先を自動作成する。
+`rerun`は元の実行の保存先を使う。変更する場合や削除済みの場合は`scratch_ref`で指定する。
+
+保存先は毎回`SCRATCH_DIR`としてexportする。`run`の`workdir`は実行前の明示的なcdで、
+`workdir="$SCRATCH_DIR"`とその配下も指定できる。保存先が不要になったら作業ディレクトリを外へ移し、
+結果の`scratch_ref`をScratchの`delete`へ渡す。実行中はleaseにより削除を防ぐ。
 
 初期作業ディレクトリと一時保存先のルートは、サーバー起動時に存在しなければ作成する。
 保存先のルートは`SCRATCH_ROOT`、未指定なら初期作業ディレクトリ下の`tmp`。

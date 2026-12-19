@@ -59,6 +59,7 @@ async def main():
             schema = next(t for t in tools if t.name == 'run').inputSchema
             assert schema['required'] == ['cmd']
             assert schema['properties']['timeout_seconds']['default'] == 30
+            await call(s, 'rerun', error=True)
             reset_info = await call(s, 'reset', dict(login=False))
             assert reset_info['workdir'] == directory and reset_info['login'] is False
             assert 'unit' not in reset_info and 'pid' not in reset_info, reset_info
@@ -69,9 +70,10 @@ async def main():
                        'set -- first second; umask 027\n'
                        f'source {shlex.quote(str(source))}\nmkdir sub; cd sub\n'
                        'printf "%s\\n" "$startup_count"')
-            a = await call(s, 'run', dict(cmd=command))
+            selected = space.create()
+            a = await call(s, 'run', dict(cmd=command, scratch_ref=selected['scratch_ref']))
             assert a['exit_code'] == 0 and a['output_tail'] == '1\n', a
-            assert a['workdir'] == str(root / 'sub') and 'scratch_ref' in a, a
+            assert a['workdir'] == str(root / 'sub') and a['scratch_ref'] == selected['scratch_ref'], a
             assert not ({'state', 'status', 'output_truncated', 'log_path', 'result_path',
                          'unit', 'pid', 'elapsed_seconds', 'cpu_seconds',
                          'session_memory_peak_bytes', 'io_read_bytes', 'io_write_bytes'} & a.keys()), a
@@ -83,6 +85,7 @@ async def main():
             b_detail = await call(s, 'result', dict(detail=True))
             assert b_detail['status'] == 'completed' and b_detail['pid'] == a_detail['pid']
             assert b_detail['unit'] == a_detail['unit'] and b_detail['scratch_ref'] == a['scratch_ref']
+            assert Path(b_detail['log_path']).parent.parent == Path(selected['path'])
             assert b_detail['workdir'] == str(root / 'sub')
             assert 'memory_peak_bytes' not in b_detail and b_detail['session_memory_peak_bytes'] > 0
             assert b_detail['cpu_seconds'] is not None and b_detail['io_write_bytes'] is not None
@@ -96,6 +99,7 @@ async def main():
             other = await call(s, 'run', dict(cmd='echo "${v-unset}"'), owner='two')
             other_detail = await call(s, 'result', dict(detail=True), owner='two')
             assert other['output_tail'] == 'unset\n' and other_detail['pid'] != a_detail['pid']
+            assert other['scratch_ref'] != selected['scratch_ref']
             ag_raw = await s.call_tool('run', dict(cmd='echo ag'),
                                        meta={'antigravity.google/conversation_id': 'ag-one'})
             assert not ag_raw.isError and ag_raw.structuredContent is None and len(ag_raw.content) == 1
@@ -198,10 +202,33 @@ async def main():
             assert await call(s, 'result') == retained
             repeat = await call(s, 'rerun')
             assert repeat['output_tail'] == 'restart-history\n' and repeat['workdir'] == directory, repeat
+            assert repeat['scratch_ref'] == selected['scratch_ref']
             space.delete([repeat['scratch_ref']])
             assert (await call(s, 'result'))['state'] == 'expired'
             new = await call(s, 'run', dict(cmd='echo new-storage'))
             assert new['scratch_ref'] != repeat['scratch_ref'] and 'workdir' not in new, new
+
+            replacement = space.create()
+            switched = await call(s, 'run', dict(cmd='false', scratch_ref=replacement['scratch_ref']))
+            assert switched['exit_code'] == 1 and switched['scratch_ref'] == replacement['scratch_ref']
+            await call(s, 'run', dict(cmd='true', scratch_ref=new['scratch_ref'],
+                                      workdir='$SCRATCH_DIR/missing'), error=True)
+            await call(s, 'run', dict(cmd='true', scratch_ref=selected['scratch_ref']), error=True)
+            assert await call(s, 'result') == switched
+            await call(s, 'reset')
+            reused = await call(s, 'run', dict(cmd='echo "$SCRATCH_DIR"; pwd', workdir='$SCRATCH_DIR'))
+            assert reused['output_tail'] == (replacement['path'] + '\n') * 2, reused
+            assert 'scratch_ref' not in reused, reused
+
+        async with connect() as s:
+            restored = await call(s, 'run', dict(cmd='echo "$SCRATCH_DIR"'))
+            assert restored['scratch_ref'] == replacement['scratch_ref']
+            assert restored['output_tail'] == replacement['path'] + '\n'
+            override = await call(s, 'rerun', dict(scratch_ref=new['scratch_ref']))
+            assert override['scratch_ref'] == new['scratch_ref']
+            following = await call(s, 'run', dict(cmd='echo "$SCRATCH_DIR"'))
+            assert following['output_tail'] == override['output_tail'] != restored['output_tail']
+            assert 'scratch_ref' not in following, following
         print('restart recovery, rerun, scratch expiry and shutdown: passed', flush=True)
 
 

@@ -18,15 +18,13 @@ class SessionState:
         self.path = root / 'environment.sqlite3'
         os.close(os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600))
 
-    def command(self) -> dict:
+    def command(self) -> dict | None:
         with closing(sqlite3.connect(self.path, timeout=10)) as db:
             db.execute('CREATE TABLE IF NOT EXISTS last_command '
                        '(session TEXT PRIMARY KEY, arguments TEXT NOT NULL)')
             row = db.execute('SELECT arguments FROM last_command WHERE session=?',
                              (self.session,)).fetchone()
-            if row is None:
-                raise ValueError('No previous blocking-shell command in this conversation')
-            return json.loads(row[0])
+            return json.loads(row[0]) if row else None
 
     def accept(self, arguments: dict, logs: Path, record: dict) -> Path:
         with closing(sqlite3.connect(self.path, timeout=10)) as db, db:

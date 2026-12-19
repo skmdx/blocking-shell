@@ -4,7 +4,7 @@
 # ///
 """Persistent Bash execution with blocking replies and durable results."""
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 import fcntl
 import json
 import os
@@ -162,17 +162,28 @@ def work_directory(value: str | None, scratch: Path) -> Path | None:
     return path
 
 
-def default_scratch(shell: ShellSession, state: SessionState) -> str:
+def lease_scratch(stack: ExitStack, shell: ShellSession, state: SessionState,
+                  requested: str | None) -> tuple[str, Path]:
     space = ScratchSpace(session=state.session)
-    if shell.scratch_ref:
+
+    def acquire(ref: str) -> tuple[str, Path]:
+        return ref, stack.enter_context(space.lease(ref))
+
+    if requested is not None:
+        return acquire(requested)
+    if shell.scratch_ref is None:
+        previous = state.command()
+        if previous is not None:
+            shell.scratch_ref = previous.get('scratch_ref')
+    if shell.scratch_ref is not None:
         try:
-            with space.lease(shell.scratch_ref):
-                return shell.scratch_ref
+            return acquire(shell.scratch_ref)
         except (ValueError, FileNotFoundError):
             pass
-    reference = space.create()['scratch_ref']
-    shell.scratch_ref = reference
-    return reference
+    # Keep automatic storage reusable even if workdir validation rejects this call.
+    fresh = space.create()['scratch_ref']
+    shell.scratch_ref = fresh
+    return acquire(fresh)
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=True, openWorldHint=True))
@@ -182,7 +193,7 @@ async def run(
     workdir: Annotated[str | None, Field(
         description="Optional cd before execution; absolute path or $SCRATCH_DIR[/subdir].")] = None,
     scratch_ref: Annotated[str | None, Field(
-        description="Scratch storage for logs; omitted selects reusable automatic storage.")] = None,
+        description="Set Scratch storage for this and later runs. Omit to reuse it or create if missing.")] = None,
     max_output_tokens: Annotated[int, Field(ge=0, strict=True,
         description="Returned log tail token limit, default 1000; full output is saved.")] = 1000,
     timeout_seconds: Annotated[int, Field(ge=1, le=86400, strict=True,
@@ -211,8 +222,8 @@ async def run(
     async with shell.lock:
         if shell.lost:
             raise ValueError(f'Bash state lost ({shell.lost}); call reset before run')
-        ref = scratch_ref or default_scratch(shell, state)
-        with ScratchSpace().lease(ref) as logs:
+        with ExitStack() as stack:
+            ref, logs = lease_scratch(stack, shell, state, scratch_ref)
             work = work_directory(workdir, logs)
             if not shell.unit and work:
                 shell.workdir = work
@@ -233,6 +244,7 @@ async def run(
                              memory_max_mib=shell.memory_max_mib)
             out = state.accept(arguments, logs, dict(scratch_ref=ref, unit=shell.unit,
                                                     started=started, before=before))
+            shell.scratch_ref = ref
             with (out / 'active.lock').open('wb') as owner:
                 fcntl.flock(owner, fcntl.LOCK_EX)
                 log = out / 'output.log'
@@ -379,11 +391,14 @@ async def rerun(ctx: Context, run_ref: str | None = None, scratch_ref: str | Non
     """Repeat the last or selected command in current Bash state, with fresh logs.
 
     Saved cmd and run settings survive server restart. Repeats side effects.
-    scratch_ref can replace deleted storage. Invalid requests do not replace history.
+    Uses saved scratch_ref unless overridden. Following runs reuse that storage.
+    Invalid requests do not replace history.
     """
     state = session_state(ctx)
     arguments = state.command() if run_ref is None else state.execution(run_ref).get('arguments')
     if arguments is None:
+        if run_ref is None:
+            raise ValueError('No previous blocking-shell command in this conversation')
         raise ValueError('This execution has no saved run settings; cannot rerun by ID')
     # Retained histories may predate the Bash-only API.
     arguments = {key: value for key, value in arguments.items()
