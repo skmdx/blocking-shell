@@ -29,8 +29,10 @@ PROPERTIES = ('LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus
               'IOReadBytes,IOWriteBytes,ControlGroup,ActiveEnterTimestampMonotonic')
 
 
-def startup_environment() -> dict[str, str]:
+def startup_environment(codex_thread_id: str | None = None) -> dict[str, str]:
     env = dict(os.environ)
+    if codex_thread_id is not None:
+        env['CODEX_THREAD_ID'] = codex_thread_id
     config = Path(env.get('CODEX_HOME', Path.home() / '.codex')) / 'config.toml'
     try:
         with config.open('rb') as stream:
@@ -96,9 +98,10 @@ def metrics(before: dict, after: dict) -> dict:
 
 
 class ShellSession:
-    def __init__(self, workdir: Path):
+    def __init__(self, workdir: Path, codex_thread_id: str | None = None):
         self.lock = asyncio.Lock()
         self.workdir = workdir
+        self.codex_thread_id = codex_thread_id
         self.login = True
         self.memory_max_mib = 8192
         self.scratch_ref: str | None = None
@@ -124,7 +127,7 @@ class ShellSession:
                 self.lost = 'shell exited'
                 raise ValueError('Bash state lost (shell exited); call reset before run')
             return
-        self.env = startup_environment()
+        self.env = startup_environment(self.codex_thread_id)
         bash = shutil.which('bash')
         if bash is None:
             raise ValueError('Bash is required')

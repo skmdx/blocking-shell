@@ -19,6 +19,7 @@ codex plugin add blocking-shell@blocking-shell
 
 ## 使い方
 
+状態の引き継ぎが必要な連続処理や長時間のビルド・試験に使い、通常のシェルや限定読取りで済む短い`sed`/`cat`/`rg`の連続実行には使わない。
 通常は`run(cmd=...)`だけでよい。30秒を超える処理では
 `run(cmd="make", timeout_seconds=600)`のように実行ごとに制限時間を指定する。
 
@@ -65,14 +66,14 @@ Bashの内部通信領域もこのルートを使い、`SCRATCH_ROOT`指定時�
 ## 状態と結果
 
 通常の非ゼロ終了では状態を保持する。`exit`・`exec`・`set -e`によるシェル終了、
-タイムアウト、キャンセル、OOMでは`state_lost`を返し、再開には`reset`が必要。
+タイムアウト、キャンセル、OOMではcgroup全体（`KillMode=control-group`）を停止して`state_lost`を返し、再開には`reset`が必要。
 Bashの起動設定を変更する場合もresetを使う。省略したreset設定は現在のcwd・login・メモリ制限を保持する。
 MCPサーバーの再起動はBash状態を失う。会話の圧縮だけなら、サーバーが存続している限り保持する。
 削除済みのcwdからresetする場合は既存の`workdir`を指定する。
 
 Codexへの応答はMCPの`structuredContent`に一度だけ置き、`content`は空にする（Antigravityなどテキスト専用ホストへはコンパクトJSONで返す）。
 完了済み応答では`state`を省略し、正常完了では`status`も省略する（失敗・タイムアウト・キャンセル時のみ`status`を返す）。
-空の`output_tail`と`output_truncated=false`は省略する。`workdir`と`scratch_ref`は初回と変更時のみ、`log_path`は出力省略時のみ返す。
+空の`output_tail`と`output_truncated=false`は省略する。`workdir`と`scratch_ref`は初回と変更時のみ、`log_path`は出力省略時のみ返す。`output_truncated`がtrueのときは同じコマンドを再実行せず`log_path`を直接読む。
 `unit`・`pid`・`result_path`は通常の応答から省き、`systemd_log_path`・`unit_result`は`state_lost`時のみ返す。
 リソース計測（`elapsed_seconds`・`cpu_seconds`・`session_memory_peak_bytes`・`io_read_bytes`・`io_write_bytes`）は、
 実行時間5秒以上・CPU 5秒以上・IO合計64 MiB以上、または`timeout`・`state_lost`・`accounting_error`発生時に自動添付する（`cpu_seconds`は応答では小数3桁丸め）。
@@ -82,8 +83,8 @@ CPU・IOは実行区間のcgroupカウンタ差分で、並行するバックグ
 `accounting_error`・`cleanup_error`があれば確認する。
 出力制限はo200k_baseによる計数で、課金トークン数ではない。
 
-バックグラウンドジョブは次の呼び出しへ残り、resetまたはサーバーの正常終了で停止する。
-完了を評価する作業はフォアグラウンドで実行する。
+バックグラウンドジョブは同じcgroupを共有して次の呼び出しへ残り、終了・reset・`state_lost`（タイムアウト等）・サーバーの正常終了で停止する。
+シグナルで中断されるバックグラウンド処理（`codex-control job steer`等）を短いタイムアウトの実行と混在させない。完了を評価する作業はフォアグラウンドで実行する。
 タイムアウトには独立したsystemd timerも設定し、サーバーの強制終了後も停止期限を守る。
 強制終了時の結果確定やBash状態の復元は行わない。
 
@@ -93,6 +94,7 @@ CPU・IOは実行区間のcgroupカウンタ差分で、並行するバックグ
 
 共通の環境設定はCodexユーザー設定の`shell_environment_policy.set.BASH_ENV`を参照し、
 未指定時はサーバー起動時のBASH_ENVを継承する。Bashの起動時に一度だけ読む。
+Codexからの呼び出しではMCPメタデータの`threadId`（未指定時はサーバー環境の`CODEX_THREAD_ID`）をBash起動時および`reset`後の`CODEX_THREAD_ID`へ引き継ぐ。
 従来のset_env・bashrc登録ツールと圧縮フックは削除した。export・unset・sourceを直接使う。
 旧登録内容は自動適用しない。履歴DBは従来と同じ
 `$XDG_STATE_HOME/blocking-shell`（既定`~/.local/state/blocking-shell`）に置き、
@@ -112,6 +114,7 @@ TMPDIRを既存の一時保存先に設定して実行する。実MCP通信とsy
 ```sh
 uv run --script plugins/blocking-shell/tests/test_startup.py
 uv run --script plugins/blocking-shell/tests/test_repl.py
+uv run --script plugins/blocking-shell/tests/test_thread_env.py
 uv run --script plugins/blocking-shell/tests/test_recovery.py
 uv run --script plugins/blocking-shell/tests/test_history.py
 uv run --script plugins/blocking-shell/tests/test_patterns.py

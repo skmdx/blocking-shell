@@ -69,10 +69,10 @@ async def main():
                        'shopt -s expand_aliases nullglob; alias hi="echo alias"\n'
                        'set -- first second; umask 027\n'
                        f'source {shlex.quote(str(source))}\nmkdir sub; cd sub\n'
-                       'printf "%s\\n" "$startup_count"')
+                       'printf "%s:%s\\n" "$startup_count" "$CODEX_THREAD_ID"')
             selected = space.create()
             a = await call(s, 'run', dict(cmd=command, scratch_ref=selected['scratch_ref']))
-            assert a['exit_code'] == 0 and a['output_tail'] == '1\n', a
+            assert a['exit_code'] == 0 and a['output_tail'] == '1:one\n', a
             assert a['workdir'] == str(root / 'sub') and a['scratch_ref'] == selected['scratch_ref'], a
             assert not ({'state', 'status', 'output_truncated', 'log_path', 'result_path',
                          'unit', 'pid', 'elapsed_seconds', 'cpu_seconds',
@@ -96,9 +96,9 @@ async def main():
             assert c['status'] == 'failed' and c['exit_code'] == 1, c
             c = await call(s, 'run', dict(cmd='echo "$v"; printf err >&2; cat <<\'EOF\'\n日本語\nEOF'))
             assert c['output_tail'] == '42\nerr日本語\n', c
-            other = await call(s, 'run', dict(cmd='echo "${v-unset}"'), owner='two')
+            other = await call(s, 'run', dict(cmd='echo "${v-unset}:$CODEX_THREAD_ID"'), owner='two')
             other_detail = await call(s, 'result', dict(detail=True), owner='two')
-            assert other['output_tail'] == 'unset\n' and other_detail['pid'] != a_detail['pid']
+            assert other['output_tail'] == 'unset:two\n' and other_detail['pid'] != a_detail['pid']
             assert other['scratch_ref'] != selected['scratch_ref']
             ag_raw = await s.call_tool('run', dict(cmd='echo ag'),
                                        meta={'antigravity.google/conversation_id': 'ag-one'})
@@ -148,8 +148,8 @@ async def main():
             await call(s, 'run', dict(cmd='true'), error=True)
             assert await call(s, 'result') == timed
             await call(s, 'reset')
-            fresh = await call(s, 'run', dict(cmd='echo "${v-unset}:$startup_count"'))
-            assert fresh['output_tail'] == 'unset:1\n', fresh
+            fresh = await call(s, 'run', dict(cmd='echo "${v-unset}:$startup_count:$CODEX_THREAD_ID"'))
+            assert fresh['output_tail'] == 'unset:1:one\n', fresh
             assert 'workdir' not in fresh and 'scratch_ref' not in fresh, fresh
             fresh_detail = await call(s, 'result', dict(detail=True))
             assert fresh_detail['pid'] != a_detail['pid']

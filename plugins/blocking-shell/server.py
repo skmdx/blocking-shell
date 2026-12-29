@@ -48,16 +48,38 @@ encoding = tiktoken.get_encoding("o200k_base")
 max_token_bytes = max(map(len, encoding.token_byte_values()))
 
 
-def session_state(ctx: Context) -> SessionState:
+def meta_values(ctx: Context) -> dict:
     meta = ctx.request_context.meta
-    values = meta.model_dump() if meta else {}
+    return meta.model_dump() if meta else {}
+
+
+def session_state(ctx: Context) -> SessionState:
+    values = meta_values(ctx)
     return SessionState(values.get('threadId', values.get(
         'antigravity.google/conversation_id', os.environ.get('CODEX_THREAD_ID'))))
 
 
+def codex_thread_id(ctx: Context) -> str | None:
+    thread_id = meta_values(ctx).get('threadId')
+    if isinstance(thread_id, str) and thread_id.strip():
+        return thread_id
+    fallback = os.environ.get('CODEX_THREAD_ID')
+    return fallback if fallback and fallback.strip() else None
+
+
+def session_shell(ctx: Context, state: SessionState) -> ShellSession:
+    thread_id = codex_thread_id(ctx)
+    shell = sessions.get(state.session)
+    if shell is None:
+        shell = ShellSession(DEFAULT_WORKDIR, codex_thread_id=thread_id)
+        sessions[state.session] = shell
+    elif thread_id is not None:
+        shell.codex_thread_id = thread_id
+    return shell
+
+
 def antigravity(ctx: Context) -> bool:
-    meta = ctx.request_context.meta
-    return meta is not None and 'antigravity.google/conversation_id' in meta.model_dump()
+    return 'antigravity.google/conversation_id' in meta_values(ctx)
 
 
 def reply(ctx: Context, data: dict, error: bool = False) -> CallToolResult:
@@ -195,30 +217,36 @@ async def run(
     scratch_ref: Annotated[str | None, Field(
         description="Set Scratch storage for this and later runs. Omit to reuse it or create if missing.")] = None,
     max_output_tokens: Annotated[int, Field(ge=0, strict=True,
-        description="Returned log tail token limit, default 1000; full output is saved.")] = 1000,
+        description="Returned log tail token limit, default 1000; read log_path when output_truncated is true.")] = 1000,
     timeout_seconds: Annotated[int, Field(ge=1, le=86400, strict=True,
-        description="Foreground execution deadline in seconds. Set explicitly for commands longer than 30 seconds.")] = 30,
+        description="Foreground execution deadline in seconds (default 30; timeout stops the cgroup and loses state). Set explicitly for longer runs.")] = 30,
     memory_max_mib: Annotated[int | None, Field(ge=1, strict=True,
         description="Persistent shell and descendants' limit; initially 8192 MiB, then retained.")] = None,
 ) -> CallToolResult:
     """Run Bash and wait for completion. Usually pass only cmd.
 
-    One noninteractive Bash per conversation; calls serialize. Startup files and
-    BASH_ENV run once. Use export, source, cd, unset, declare -p and declare -f
-    directly. Default cwd is CODEX_WORK or ~/codex-work. No stdin or PTY.
+    Use for stateful shell workflows and long builds/tests rather than chaining
+    short read-only sed/cat/rg inspections. One noninteractive Bash per
+    conversation; calls serialize. Startup files and BASH_ENV run once. Use
+    export, source, cd, unset, declare -p and declare -f directly. Default cwd
+    is CODEX_WORK or ~/codex-work. No stdin or PTY.
     Returns compact structured output: omitted status means completed, omitted
     output_tail/output_truncated mean empty/complete output, workdir and
-    scratch_ref appear on first use or change, log_path appears on truncation,
-    and CPU/IO/memory/elapsed metrics attach on long/heavy/lost runs. Full logs
-    and result.json stay on disk; use result(detail=true) for paths, unit, pid
-    and metrics on short runs. Timeout/cancellation/OOM/exit lose state: call
-    reset. Server restart loses shell state; compaction retains it while the
-    server lives. Use result after lost responses, Scratch delete when done.
+    scratch_ref appear on first use or change, log_path appears on truncation
+    (read log_path instead of re-running), and CPU/IO/memory/elapsed metrics
+    attach on long/heavy/lost runs. Full logs and result.json stay on disk; use
+    result(detail=true) for paths, unit, pid and metrics on short runs.
+    Set timeout_seconds explicitly for work over 30s: timeout, cancellation,
+    OOM or shell exit stop the entire cgroup (including background or
+    cancel-on-signal descendants) and lose state; call reset afterward. Avoid
+    mixing cancel-on-signal background commands with short-timeout runs. Server
+    restart loses shell state; compaction retains it while the server lives.
+    Use result after lost responses, Scratch delete when done.
     """
     if '\0' in cmd:
         raise ValueError('cmd must not contain NUL')
     state = session_state(ctx)
-    shell = sessions.setdefault(state.session, ShellSession(DEFAULT_WORKDIR))
+    shell = session_shell(ctx, state)
     async with shell.lock:
         if shell.lost:
             raise ValueError(f'Bash state lost ({shell.lost}); call reset before run')
@@ -422,7 +450,7 @@ async def reset(
     Invalid settings leave the shell intact. Saved results/history remain.
     """
     state = session_state(ctx)
-    shell = sessions.setdefault(state.session, ShellSession(DEFAULT_WORKDIR))
+    shell = session_shell(ctx, state)
     async with shell.lock:
         work = work_directory(workdir, DEFAULT_WORKDIR) if workdir is not None else shell.workdir
         assert work is not None
