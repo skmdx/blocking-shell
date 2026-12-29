@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -11,7 +12,7 @@ import stat
 import subprocess
 import time
 import uuid
-from word_ids import WORDS, new_id
+from word_ids import WORDS, new_id, valid_id
 
 
 class ScratchSpace:
@@ -51,11 +52,54 @@ class ScratchSpace:
         root = self.state / 'tmpfs' if 'tmpfs_boot_id' in record else self.root
         return root / name
 
+    def _boot_id(self) -> str:
+        return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+    def _open_exclusive_lock(self, ref: str) -> int:
+        fd = os.open(self.state / f'{ref}.lock', os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def _retire(self, records: dict, ref: str, session: str):
+        records[ref] = dict(session=session, deleted=True)
+        (self.state / f'{ref}.lock').unlink(missing_ok=True)
+
+    def _tree_stats(self, path: Path) -> tuple[int, int]:
+        """Return (latest_mtime_ns, total_bytes) across path and descendants without following symlinks."""
+        root_info = path.lstat()
+        latest_mtime_ns = root_info.st_mtime_ns
+        root_dev = root_info.st_dev
+        total_bytes = 0
+        seen_inodes: set[tuple[int, int]] = set()
+        stack = [path]
+        while stack:
+            current = stack.pop()
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    info = entry.stat(follow_symlinks=False)
+                    if info.st_dev != root_dev:
+                        raise ValueError('scratch directory spans multiple filesystems')
+                    if info.st_mtime_ns > latest_mtime_ns:
+                        latest_mtime_ns = info.st_mtime_ns
+                    if stat.S_ISDIR(info.st_mode):
+                        stack.append(Path(entry.path))
+                    elif stat.S_ISREG(info.st_mode):
+                        key = (info.st_dev, info.st_ino)
+                        if info.st_nlink <= 1 or key not in seen_inodes:
+                            if info.st_nlink > 1:
+                                seen_inodes.add(key)
+                            total_bytes += info.st_size
+        return latest_mtime_ns, total_bytes
+
     def _path(self, record: dict) -> Path:
         path = self._directory(record)
         if 'tmpfs_boot_id' in record:
             # tmpfs inodes can be reused after reboot; the registry is durable.
-            if record['tmpfs_boot_id'] != Path('/proc/sys/kernel/random/boot_id').read_text().strip():
+            if record['tmpfs_boot_id'] != self._boot_id():
                 raise FileNotFoundError('scratch tmpfs contents expired after reboot')
             device = record['identity'][0]
             if path.parent.is_symlink():
@@ -78,7 +122,7 @@ class ScratchSpace:
             filesystem = subprocess.check_output(['stat', '-f', '-c', '%T', '--', str(root)], text=True).strip()
             if filesystem != 'tmpfs':
                 raise ValueError('scratch storage must be tmpfs; run tools/scratch/setup-tmpfs.sh')
-            boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+            boot_id = self._boot_id()
             for _ in range(100):
                 path = root / new_id(records.__contains__)
                 try:
@@ -191,8 +235,7 @@ class ScratchSpace:
                 fd = None
                 try:
                     path = self._path(record)
-                    fd = os.open(self.state / f'{ref}.lock', os.O_RDONLY | os.O_NOFOLLOW)
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fd = self._open_exclusive_lock(ref)
                     shutil.rmtree(path)
                 except BlockingIOError:
                     result['skipped_active'].append(ref)
@@ -200,7 +243,7 @@ class ScratchSpace:
                 except FileNotFoundError:
                     # Missing lock files do not authorize deleting an unprotected directory.
                     if ('tmpfs_boot_id' not in record or record['tmpfs_boot_id'] ==
-                            Path('/proc/sys/kernel/random/boot_id').read_text().strip()) and self._directory(record).exists():
+                            self._boot_id()) and self._directory(record).exists():
                         result['errors'][ref] = 'scratch lease file is missing'
                         continue
                     result['missing'].append(ref)
@@ -212,7 +255,98 @@ class ScratchSpace:
                 finally:
                     if fd is not None:
                         os.close(fd)
-                records[ref] = dict(session=self.session, deleted=True)
-                (self.state / f'{ref}.lock').unlink(missing_ok=True)
+                self._retire(records, ref, self.session)
             self._save(records)
         return {key: value for key, value in result.items() if value or key == 'deleted'}
+
+    def prune(self, max_age_hours: float = 24.0, dry_run: bool = False) -> dict:
+        """Inspect or prune stale managed tmpfs scratch directories across all sessions."""
+        if (isinstance(max_age_hours, bool) or not isinstance(max_age_hours, (int, float))
+                or not math.isfinite(max_age_hours) or max_age_hours < 0):
+            raise ValueError('max_age_hours must be a finite number >= 0')
+        result: dict = dict(
+            dry_run=bool(dry_run),
+            max_age_hours=float(max_age_hours),
+            candidates=[],
+            deleted=[],
+            missing=[],
+            skipped_active=[],
+            skipped_recent=[],
+            errors={},
+        )
+        boot_id = self._boot_id()
+        now_ns = time.time_ns()
+        cutoff_ns = now_ns - int(max_age_hours * 3_600_000_000_000)
+        with self._registry() as records:
+            changed = False
+            try:
+                for ref in sorted(records):
+                    record = records[ref]
+                    if record.get('deleted') or 'tmpfs_boot_id' not in record:
+                        continue
+                    if not valid_id(ref) or record.get('name') != ref:
+                        continue
+                    try:
+                        path = self._path(record)
+                    except FileNotFoundError:
+                        if record['tmpfs_boot_id'] == boot_id:
+                            try:
+                                fd = self._open_exclusive_lock(ref)
+                            except BlockingIOError:
+                                result['skipped_active'].append(ref)
+                                continue
+                            except FileNotFoundError:
+                                pass
+                            except OSError as error:
+                                result['errors'][ref] = str(error)
+                                continue
+                            else:
+                                os.close(fd)
+                        result['missing'].append(ref)
+                        if not dry_run:
+                            self._retire(records, ref, record['session'])
+                            changed = True
+                        continue
+                    except (OSError, ValueError) as error:
+                        result['errors'][ref] = str(error)
+                        continue
+                    try:
+                        fd = self._open_exclusive_lock(ref)
+                    except BlockingIOError:
+                        result['skipped_active'].append(ref)
+                        continue
+                    except FileNotFoundError:
+                        result['errors'][ref] = 'scratch lease file is missing'
+                        continue
+                    except OSError as error:
+                        result['errors'][ref] = str(error)
+                        continue
+                    try:
+                        latest_mtime_ns, size_bytes = self._tree_stats(path)
+                        if latest_mtime_ns > cutoff_ns:
+                            result['skipped_recent'].append(ref)
+                            continue
+                        entry = dict(
+                            scratch_ref=ref,
+                            path=str(path),
+                            session=record['session'],
+                            mtime_ms=latest_mtime_ns // 1_000_000,
+                            age_seconds=round(max(0.0, (now_ns - latest_mtime_ns) / 1_000_000_000), 3),
+                            size_bytes=size_bytes,
+                        )
+                        if not dry_run:
+                            shutil.rmtree(path)
+                    except (OSError, ValueError) as error:
+                        result['errors'][ref] = str(error)
+                        continue
+                    finally:
+                        os.close(fd)
+                    if not dry_run:
+                        self._retire(records, ref, record['session'])
+                        result['deleted'].append(ref)
+                        changed = True
+                    result['candidates'].append(entry)
+            finally:
+                if changed:
+                    self._save(records)
+        return result
