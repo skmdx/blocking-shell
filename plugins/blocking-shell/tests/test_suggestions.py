@@ -128,11 +128,8 @@ async def check_live_plugin_removal_survives(plugin: Path):
                 command=sys.executable, args=[str(copied/'server.py')], env=env)) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
-                warmup = await call(session, 'run', dict(
-                    cmd='echo before-removal', workdir=directory,
-                    scratch_ref=scratch['scratch_ref']), owner='live')
-                assert warmup['exit_code'] == 0 and warmup['output_tail'] == 'before-removal\n', warmup
-                # Simulate plugin cache rotation deleting the running server's source directory.
+                # Start live Bash without calling run/suggestion yet, then delete the source dir.
+                await call(session, 'reset', dict(workdir=directory), owner='live')
                 shutil.rmtree(copied)
                 assert not copied.exists()
                 results = []

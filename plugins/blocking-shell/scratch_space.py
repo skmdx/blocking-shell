@@ -1,6 +1,7 @@
 """Shared scratch references and cross-process leases. Canonical source: tools/scratch."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 from contextlib import contextmanager
 import fcntl
 import json
@@ -259,11 +260,50 @@ class ScratchSpace:
             self._save(records)
         return {key: value for key, value in result.items() if value or key == 'deleted'}
 
-    def prune(self, max_age_hours: float = 24.0, dry_run: bool = False) -> dict:
-        """Inspect or prune stale managed tmpfs scratch directories across all sessions."""
+    def _normalize_sessions(self, name: str, values: Iterable[str] | None) -> frozenset[str] | None:
+        if values is None:
+            return None
+        if isinstance(values, (str, bytes)):
+            raise ValueError(f'{name} must be an iterable of non-empty session IDs, not a string')
+        normalized: set[str] = set()
+        for item in values:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(f'{name} entries must be non-empty strings')
+            normalized.add(item)
+        return frozenset(normalized)
+
+    def tmpfs_sessions(self) -> set[str]:
+        """Return session IDs owning non-deleted managed word-id tmpfs directories."""
+        with self._registry() as records:
+            return {
+                record['session']
+                for ref, record in records.items()
+                if not record.get('deleted')
+                and 'tmpfs_boot_id' in record
+                and valid_id(ref)
+                and record.get('name') == ref
+            }
+
+    def prune(
+        self,
+        max_age_hours: float = 24.0,
+        dry_run: bool = False,
+        *,
+        sessions: Iterable[str] | None = None,
+        ended_sessions: Iterable[str] | None = None,
+    ) -> dict:
+        """Inspect or prune stale managed tmpfs scratch directories across sessions.
+
+        If ``sessions`` is given, restrict inspection, deletion and missing-entry retirement
+        to those session IDs. If ``ended_sessions`` is given, unleased managed tmpfs
+        directories belonging to those sessions are eligible regardless of ``max_age_hours``;
+        active cross-process leases are still strictly protected.
+        """
         if (isinstance(max_age_hours, bool) or not isinstance(max_age_hours, (int, float))
                 or not math.isfinite(max_age_hours) or max_age_hours < 0):
             raise ValueError('max_age_hours must be a finite number >= 0')
+        session_filter = self._normalize_sessions('sessions', sessions)
+        ended_set = self._normalize_sessions('ended_sessions', ended_sessions) or frozenset()
         result: dict = dict(
             dry_run=bool(dry_run),
             max_age_hours=float(max_age_hours),
@@ -272,6 +312,8 @@ class ScratchSpace:
             missing=[],
             skipped_active=[],
             skipped_recent=[],
+            recent=[],
+            active=[],
             errors={},
         )
         boot_id = self._boot_id()
@@ -286,6 +328,9 @@ class ScratchSpace:
                         continue
                     if not valid_id(ref) or record.get('name') != ref:
                         continue
+                    owner = record['session']
+                    if session_filter is not None and owner not in session_filter:
+                        continue
                     try:
                         path = self._path(record)
                     except FileNotFoundError:
@@ -294,6 +339,14 @@ class ScratchSpace:
                                 fd = self._open_exclusive_lock(ref)
                             except BlockingIOError:
                                 result['skipped_active'].append(ref)
+                                result['active'].append(dict(
+                                    scratch_ref=ref,
+                                    path=str(self._directory(record)),
+                                    session=owner,
+                                    created_at_ms=record.get('created_at_ms'),
+                                    lease='active',
+                                    missing=True,
+                                ))
                                 continue
                             except FileNotFoundError:
                                 pass
@@ -304,7 +357,7 @@ class ScratchSpace:
                                 os.close(fd)
                         result['missing'].append(ref)
                         if not dry_run:
-                            self._retire(records, ref, record['session'])
+                            self._retire(records, ref, owner)
                             changed = True
                         continue
                     except (OSError, ValueError) as error:
@@ -314,6 +367,14 @@ class ScratchSpace:
                         fd = self._open_exclusive_lock(ref)
                     except BlockingIOError:
                         result['skipped_active'].append(ref)
+                        result['active'].append(dict(
+                            scratch_ref=ref,
+                            path=str(path),
+                            session=owner,
+                            created_at_ms=record.get('created_at_ms'),
+                            lease='active',
+                            missing=False,
+                        ))
                         continue
                     except FileNotFoundError:
                         result['errors'][ref] = 'scratch lease file is missing'
@@ -323,17 +384,23 @@ class ScratchSpace:
                         continue
                     try:
                         latest_mtime_ns, size_bytes = self._tree_stats(path)
-                        if latest_mtime_ns > cutoff_ns:
-                            result['skipped_recent'].append(ref)
-                            continue
                         entry = dict(
                             scratch_ref=ref,
                             path=str(path),
-                            session=record['session'],
+                            session=owner,
+                            created_at_ms=record.get('created_at_ms'),
                             mtime_ms=latest_mtime_ns // 1_000_000,
                             age_seconds=round(max(0.0, (now_ns - latest_mtime_ns) / 1_000_000_000), 3),
                             size_bytes=size_bytes,
+                            lease='none',
                         )
+                        is_stale = latest_mtime_ns <= cutoff_ns
+                        is_ended = owner in ended_set
+                        if not is_stale and not is_ended:
+                            result['skipped_recent'].append(ref)
+                            result['recent'].append(entry)
+                            continue
+                        entry['reason'] = 'age' if is_stale else 'ended_session'
                         if not dry_run:
                             shutil.rmtree(path)
                     except (OSError, ValueError) as error:
@@ -342,7 +409,7 @@ class ScratchSpace:
                     finally:
                         os.close(fd)
                     if not dry_run:
-                        self._retire(records, ref, record['session'])
+                        self._retire(records, ref, owner)
                         result['deleted'].append(ref)
                         changed = True
                     result['candidates'].append(entry)
