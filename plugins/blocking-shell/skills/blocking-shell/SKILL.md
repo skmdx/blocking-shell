@@ -70,9 +70,10 @@ heavy runs (>=5s elapsed, >=5s CPU, or >=64 MiB IO) and on timeout, state_lost
 or accounting_error. Full output and result.json stay on disk; call
 result(detail=true) when paths, unit, pid or short-run metrics are needed.
 CPU/IO are cgroup deltas over the execution interval, including background jobs;
-session_memory_peak_bytes covers the entire Bash lifetime. Missing counters are
-null. Investigate accounting_error or cleanup_error before relying on
-measurements or cleanup.
+session_memory_peak_bytes is the cumulative cgroup peak across the Bash session
+(not reset per command; resets on reset/restart). Missing counters are null.
+Investigate accounting_error or cleanup_error before relying on measurements or
+cleanup.
 
 The initial memory limit is 8 GiB for Bash and descendants. A changed memory
 limit persists.
@@ -97,7 +98,9 @@ rerun() repeats the last accepted cmd and settings in current Bash state.
 Select earlier work with run_ref. It reuses the saved scratch_ref unless
 overridden. Subsequent run calls use the directory chosen by rerun.
 It repeats side effects and requires the same authorization as run.
-An optional suggestion about repeated long commands is advisory.
+An optional suggestion about repeated long commands is advisory; if suggestion
+generation fails, the run result is still saved and returned with
+suggestion_error.
 
 Background jobs share the session cgroup and persist until they end, reset,
 `state_lost` (timeout/cancellation/OOM/exit) or server shutdown. Do not mix

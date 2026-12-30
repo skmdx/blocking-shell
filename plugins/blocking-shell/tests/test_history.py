@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = []
+# dependencies = ["tree-sitter>=0.25,<0.26", "tree-sitter-bash>=0.25,<0.26"]
 # ///
 """Execution IDs must remain unique after their old log directory is removed."""
 import os

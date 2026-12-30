@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from command_patterns import HISTORY_LIMIT, Pattern, SUGGESTION, patterns
 from word_ids import new_id
 
 
@@ -57,8 +58,6 @@ class SessionState:
             return out
 
     def suggestion(self, command: str, workdir: str, shell: str) -> str | None:
-        from command_patterns import HISTORY_LIMIT, Pattern, SUGGESTION, patterns
-
         if Path(shell).name not in ('bash', 'sh'):
             return None
         candidates = patterns(command)

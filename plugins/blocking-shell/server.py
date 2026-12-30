@@ -7,6 +7,7 @@ import asyncio
 from contextlib import ExitStack, asynccontextmanager
 import fcntl
 import json
+import logging
 import os
 from pathlib import Path
 import signal
@@ -28,6 +29,7 @@ METRICS_CPU_THRESHOLD = 5.0
 METRICS_IO_THRESHOLD = 64 * 1024 * 1024
 sessions: dict[str, ShellSession] = {}
 terminating = False
+logger = logging.getLogger('blocking-shell')
 
 
 @asynccontextmanager
@@ -162,7 +164,7 @@ def summarize(data: dict, detail: bool = False) -> dict:
         for key in ('session_memory_peak_bytes', 'io_read_bytes', 'io_write_bytes'):
             if key in data:
                 summary[key] = data[key]
-    for key in ('state_lost', 'accounting_error', 'cleanup_error', 'suggestion'):
+    for key in ('state_lost', 'accounting_error', 'cleanup_error', 'suggestion', 'suggestion_error'):
         if data.get(key):
             summary[key] = data[key]
     if detail or data.get('state_lost'):
@@ -223,6 +225,28 @@ def lease_scratch(stack: ExitStack, shell: ShellSession, state: SessionState,
         space.delete([fresh])
         raise
     return ref, logs, True
+
+
+def write_result(out: Path, data: dict) -> None:
+    pending = out / 'result.pending'
+    pending.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+    pending.replace(out / 'result.json')
+
+
+def attach_suggestion(state: SessionState, out: Path, data: dict,
+                      cmd: str, workdir: str) -> None:
+    """Compute optional advisory suggestion after core result.json is durable."""
+    try:
+        suggestion = state.suggestion(cmd, workdir, 'bash')
+    except Exception as exc:
+        detail = f'{type(exc).__name__}: {exc}' if str(exc) else type(exc).__name__
+        logger.exception('Advisory suggestion failed for run_ref=%s', data['run_ref'])
+        data['suggestion_error'] = detail
+        write_result(out, data)
+        return
+    if suggestion is not None:
+        data['suggestion'] = suggestion
+        write_result(out, data)
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=True, openWorldHint=True))
@@ -386,11 +410,10 @@ async def run(
                                         memory_max_bytes=counter(after, 'MemoryMax'),
                                         memory_swap_max_bytes=counter(after, 'MemorySwapMax'),
                                         control_group=after.get('ControlGroup'),
-                                        output_bytes=log.stat().st_size, output_token_encoding='o200k_base')
-                            data['suggestion'] = state.suggestion(cmd, str(work or shell.workdir), 'bash')
-                            pending = out / 'result.pending'
-                            pending.write_text(json.dumps(data, ensure_ascii=False, indent=2))
-                            pending.replace(out / 'result.json')
+                                        output_bytes=log.stat().st_size, output_token_encoding='o200k_base',
+                                        suggestion=None, suggestion_error=None)
+                            write_result(out, data)
+                    attach_suggestion(state, out, data, cmd, str(work or shell.workdir))
                     shell.reported_workdir = str(shell.workdir)
                     shell.reported_scratch_ref = ref
                     return reply(ctx, summarize(data))

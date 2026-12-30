@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -83,6 +84,17 @@ class PatternsTest(unittest.TestCase):
             self.assertIsNone(state.suggestion(command, '/build', '/bin/bash'))
             self.assertIsNotNone(state.suggestion(command, '/build', '/bin/bash'))
             self.assertIsNone(state.suggestion(command, '/build', '/bin/bash'))
+
+    def test_session_state_eagerly_imports_command_patterns(self):
+        plugin = str(Path(__file__).resolve().parents[1])
+        script = (
+            'import sys; '
+            f'sys.path.insert(0, {plugin!r}); '
+            'import session_state; '
+            'assert "command_patterns" in sys.modules'
+        )
+        completed = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
 
 
 if __name__ == '__main__':

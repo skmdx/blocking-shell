@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 
@@ -56,6 +57,7 @@ async def main():
             third_detail = await call(session, 'result', dict(detail=True))
             saved = json.loads(Path(third_detail['result_path']).read_text())
             assert saved['suggestion'] == third['suggestion']
+            assert saved['suggestion_error'] is None
             assert saved['memory_swap_max_bytes'] is None
             assert saved['accounting_error'] is None and saved['cleanup_error'] is None
             assert saved['io_read_bytes'] is not None and saved['io_write_bytes'] is not None
@@ -67,7 +69,83 @@ async def main():
             results = await asyncio.gather(*(call(session, 'run', arguments, owner='two') for _ in range(2)))
             assert sum('suggestion' in result for result in results) == 1, results
         assert not space.delete().get('skipped_active')
-    print('MCP suggestions: third call, restart, rerun, recovery, isolation and concurrency passed')
+    await check_suggestion_failure_preserves_result(plugin)
+    await check_live_plugin_removal_survives(plugin)
+    print('MCP suggestions: third call, restart, rerun, recovery, isolation, concurrency, failure isolation and live removal passed')
+
+
+async def check_suggestion_failure_preserves_result(plugin: Path):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        space = ScratchSpace(root, 'err')
+        scratch = space.create()
+        env = dict(os.environ, CODEX_WORK=directory, SCRATCH_ROOT=directory,
+                   CODEX_THREAD_ID='err', BLOCKING_SHELL_STATE_DIR=str(root/'state'))
+        bootstrap = '\n'.join([
+            'import asyncio, os, sys',
+            f'sys.path.insert(0, {str(plugin)!r})',
+            'import server',
+            'def boom(*args, **kwargs):',
+            '    raise RuntimeError("suggestion boom")',
+            'server.SessionState.suggestion = boom',
+            'os.chdir(server.DEFAULT_WORKDIR)',
+            'asyncio.run(server.serve())',
+        ])
+        async with stdio_client(StdioServerParameters(
+                command=sys.executable, args=['-c', bootstrap], env=env)) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                ran = await call(session, 'run', dict(
+                    cmd='keep=alive; echo surviving-result', workdir=directory,
+                    scratch_ref=scratch['scratch_ref']), owner='err')
+                assert ran['exit_code'] == 0 and ran['output_tail'] == 'surviving-result\n', ran
+                assert 'suggestion' not in ran, ran
+                assert ran['suggestion_error'] == 'RuntimeError: suggestion boom', ran
+                recovered = await call(session, 'result', owner='err')
+                assert recovered == ran, (recovered, ran)
+                detail = await call(session, 'result', dict(detail=True), owner='err')
+                saved = json.loads(Path(detail['result_path']).read_text())
+                assert saved['exit_code'] == 0 and saved['output_tail'] == 'surviving-result\n', saved
+                assert saved['suggestion'] is None, saved
+                assert saved['suggestion_error'] == 'RuntimeError: suggestion boom', saved
+                follow = await call(session, 'run', dict(cmd='echo "$keep"'), owner='err')
+                assert follow['exit_code'] == 0 and follow['output_tail'] == 'alive\n', follow
+        assert not space.delete().get('skipped_active')
+
+
+async def check_live_plugin_removal_survives(plugin: Path):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        copied = root / 'plugin-copy'
+        copied.mkdir()
+        for source in plugin.glob('*.py'):
+            shutil.copy2(source, copied / source.name)
+        space = ScratchSpace(root, 'live')
+        scratch = space.create()
+        env = dict(os.environ, CODEX_WORK=directory, SCRATCH_ROOT=directory,
+                   CODEX_THREAD_ID='live', BLOCKING_SHELL_STATE_DIR=str(root/'state'))
+        async with stdio_client(StdioServerParameters(
+                command=sys.executable, args=[str(copied/'server.py')], env=env)) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                warmup = await call(session, 'run', dict(
+                    cmd='echo before-removal', workdir=directory,
+                    scratch_ref=scratch['scratch_ref']), owner='live')
+                assert warmup['exit_code'] == 0 and warmup['output_tail'] == 'before-removal\n', warmup
+                # Simulate plugin cache rotation deleting the running server's source directory.
+                shutil.rmtree(copied)
+                assert not copied.exists()
+                results = []
+                for idx in range(3):
+                    res = await call(session, 'run', dict(
+                        cmd=python_command(idx), workdir=directory,
+                        scratch_ref=scratch['scratch_ref'], memory_max_mib=64, max_output_tokens=30),
+                        owner='live')
+                    assert res['exit_code'] == 0 and 'suggestion_error' not in res, res
+                    results.append(res)
+                assert 'suggestion' in results[-1], results[-1]
+                assert await call(session, 'result', owner='live') == results[-1]
+        assert not space.delete().get('skipped_active')
 
 
 if __name__ == '__main__':

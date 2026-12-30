@@ -84,7 +84,7 @@ Codexへの応答はMCPの`structuredContent`に一度だけ置き、`content`�
 実行時間5秒以上・CPU 5秒以上・IO合計64 MiB以上、または`timeout`・`state_lost`・`accounting_error`発生時に自動添付する（`cpu_seconds`は応答では小数3桁丸め）。
 完全ログと詳細JSONは従来どおりディスク（`output.log`・`result.json`）へ保存し、短時間実行の計測値や`result_path`・`unit`・`pid`が必要な場合は`result(run_ref=..., detail=true)`で取得する。
 CPU・IOは実行区間のcgroupカウンタ差分で、並行するバックグラウンド処理も含む。
-`session_memory_peak_bytes`はBash起動からの累積ピーク。取得不能はnullであり、ゼロではない。
+`session_memory_peak_bytes`はBash起動から`reset`・終了までのセッション累積ピーク（コマンド単位ではリセットされない）。取得不能はnullであり、ゼロではない。
 `accounting_error`・`cleanup_error`があれば確認する。
 出力制限はo200k_baseによる計数で、課金トークン数ではない。
 
@@ -108,7 +108,7 @@ Codexからの呼び出しではMCPメタデータの`threadId`（未指定時�
 内部通信にはFD 197・198と`__blocking_shell_`で始まる名前を予約する。
 これらを変更しない。コードはBashのトップレベルでsourceされ、関数やサブシェルでは包まない。
 
-長い類似コマンドが同じ会話・cwdで繰り返される場合は、任意のsuggestionで共通化を提案する。
+長い類似コマンドが同じ会話・cwdで繰り返される場合は、任意の`suggestion`で共通化を提案する（提案計算が失敗しても実行結果の保存・返却は継続し、`suggestion_error`に記録する）。
 400文字以上・32 KiB以下のBash/Python本文を対象に最近64候補を保持し、3回目に一度だけ通知する。
 コマンドの書換えや自動実行は行わない。
 
