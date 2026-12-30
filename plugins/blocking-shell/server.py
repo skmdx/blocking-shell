@@ -36,7 +36,9 @@ async def lifespan(app):
         yield
     finally:
         with anyio.CancelScope(shield=True):
-            await asyncio.gather(*(shell.close() for shell in sessions.values()))
+            await asyncio.gather(*(shell.close() for shell in list(sessions.values())),
+                                 return_exceptions=True)
+            sessions.clear()
         if terminating:
             # The SDK's stdin reader can be blocked in a worker thread. All
             # requests and shells are finalized here; do not wait for more stdin.
@@ -171,41 +173,56 @@ def summarize(data: dict, detail: bool = False) -> dict:
     return summary
 
 
-def work_directory(value: str | None, scratch: Path) -> Path | None:
+SCRATCH_VARS = ('$SCRATCH_DIR', '${SCRATCH_DIR}')
+
+
+def uses_scratch_var(value: str) -> bool:
+    return any(value == var or value.startswith(var + '/') for var in SCRATCH_VARS)
+
+
+def work_directory(value: str | None, scratch: Path | None) -> Path | None:
     if value is None:
         return None
-    for variable in ('$SCRATCH_DIR', '${SCRATCH_DIR}'):
-        if value == variable or value.startswith(variable + '/'):
-            value = str(scratch) + value[len(variable):]
-            break
+    if scratch is not None:
+        for variable in SCRATCH_VARS:
+            if value == variable or value.startswith(variable + '/'):
+                value = str(scratch) + value[len(variable):]
+                break
     path = Path(value)
     if not path.is_absolute() or not path.is_dir():
-        raise ValueError('workdir must be an existing absolute directory after scratch expansion')
+        detail = ' after scratch expansion' if scratch is not None else ''
+        raise ValueError(f'workdir must be an existing absolute directory{detail}')
     return path
 
 
 def lease_scratch(stack: ExitStack, shell: ShellSession, state: SessionState,
-                  requested: str | None) -> tuple[str, Path]:
+                  requested: str | None) -> tuple[str, Path, bool]:
     space = ScratchSpace(session=state.session)
 
     def acquire(ref: str) -> tuple[str, Path]:
         return ref, stack.enter_context(space.lease(ref))
 
     if requested is not None:
-        return acquire(requested)
-    if shell.scratch_ref is None:
+        ref, logs = acquire(requested)
+        return ref, logs, False
+    candidate = shell.scratch_ref
+    if candidate is None:
         previous = state.command()
         if previous is not None:
-            shell.scratch_ref = previous.get('scratch_ref')
-    if shell.scratch_ref is not None:
+            candidate = previous.get('scratch_ref')
+    if candidate is not None:
         try:
-            return acquire(shell.scratch_ref)
+            ref, logs = acquire(candidate)
+            return ref, logs, False
         except (ValueError, FileNotFoundError):
             pass
-    # Keep automatic storage reusable even if workdir validation rejects this call.
     fresh = space.create()['scratch_ref']
-    shell.scratch_ref = fresh
-    return acquire(fresh)
+    try:
+        ref, logs = acquire(fresh)
+    except BaseException:
+        space.delete([fresh])
+        raise
+    return ref, logs, True
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=True, openWorldHint=True))
@@ -225,11 +242,14 @@ async def run(
 ) -> CallToolResult:
     """Run Bash and wait for completion. Usually pass only cmd.
 
-    Use for stateful shell workflows and long builds/tests rather than chaining
-    short read-only sed/cat/rg inspections. One noninteractive Bash per
-    conversation; calls serialize. Startup files and BASH_ENV run once. Use
-    export, source, cd, unset, declare -p and declare -f directly. Default cwd
-    is CODEX_WORK or ~/codex-work. No stdin or PTY.
+    Use for long builds, tests or non-polling process waits (`tail --pid=PID -f
+    /dev/null`), and for workflows that genuinely share persistent Bash state
+    (variables, functions, sourced env, cwd). Do not use for one-off file reads,
+    short inspections, chained reads that truncate output, or shell `sleep`
+    timers. One noninteractive Bash per conversation; calls serialize. Startup
+    files and BASH_ENV run once. Use export, source, cd, unset, declare -p and
+    declare -f directly. Default cwd is CODEX_WORK or ~/codex-work. No stdin or
+    PTY.
     Returns compact structured output: omitted status means completed, omitted
     output_tail/output_truncated mean empty/complete output, workdir and
     scratch_ref appear on first use or change, log_path appears on truncation
@@ -241,7 +261,10 @@ async def run(
     cancel-on-signal descendants) and lose state; call reset afterward. Avoid
     mixing cancel-on-signal background commands with short-timeout runs. Server
     restart loses shell state; compaction retains it while the server lives.
-    Use result after lost responses, Scratch delete when done.
+    Scratch storage (explicit or auto-created) is conversation-owned and
+    persists across reset/restart for logs and result(); do not delete the
+    active $SCRATCH_DIR mid-task—clean up once with Scratch delete after all
+    runs and log reads finish (goal sessions auto-clean on goal completion).
     """
     if '\0' in cmd:
         raise ValueError('cmd must not contain NUL')
@@ -250,104 +273,130 @@ async def run(
     async with shell.lock:
         if shell.lost:
             raise ValueError(f'Bash state lost ({shell.lost}); call reset before run')
-        with ExitStack() as stack:
-            ref, logs = lease_scratch(stack, shell, state, scratch_ref)
-            work = work_directory(workdir, logs)
-            if not shell.unit and work:
-                shell.workdir = work
-            if not shell.unit and memory_max_mib is not None:
-                shell.memory_max_mib = memory_max_mib
-            try:
-                await shell.start()
-            except BaseException:
-                with anyio.CancelScope(shield=True):
-                    await shell.close()
-                raise
-            before = await shell.limits(memory_max_mib)
-            unit = shell.unit
-            assert unit is not None
-            started = time.monotonic()
-            arguments = dict(cmd=cmd, workdir=workdir, scratch_ref=ref,
-                             max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
-                             memory_max_mib=shell.memory_max_mib)
-            out = state.accept(arguments, logs, dict(scratch_ref=ref, unit=shell.unit,
-                                                    started=started, before=before))
-            shell.scratch_ref = ref
-            with (out / 'active.lock').open('wb') as owner:
-                fcntl.flock(owner, fcntl.LOCK_EX)
-                log = out / 'output.log'
-                log.touch()
-                (out / 'command.bash').write_text(command_source(cmd, work, logs))
-                data: dict = dict(run_ref=out.name.removeprefix('blocking-shell-'),
-                            state='finished', scratch_ref=ref, unit=shell.unit,
-                            log_path=str(log), result_path=str(out / 'result.json'),
-                            systemd_log_path=None, arguments=arguments)
-                status, exit_code, lost = 'completed', None, None
+        if shell.unit and shell.dead is not None and shell.dead.done():
+            shell.lost = 'shell exited'
+            with anyio.CancelScope(shield=True):
+                await shell.close()
+            raise ValueError('Bash state lost (shell exited); call reset before run')
+        if workdir is None and not shell.cwd_exists():
+            raise ValueError(
+                f'Current working directory no longer exists ({shell.workdir}); '
+                'pass an existing workdir (for example "$SCRATCH_DIR" or an absolute path) '
+                'or call reset(workdir=...).'
+            )
+        if workdir is not None and not uses_scratch_var(workdir):
+            work_directory(workdir, None)
+        created_ref: str | None = None
+        accepted = False
+        try:
+            with ExitStack() as stack:
+                ref, logs, created = lease_scratch(stack, shell, state, scratch_ref)
+                if created:
+                    created_ref = ref
+                work = work_directory(workdir, logs)
+                prev_workdir, prev_memory = shell.workdir, shell.memory_max_mib
+                starting = not shell.unit
+                if starting and work:
+                    shell.workdir = work
+                if starting and memory_max_mib is not None:
+                    shell.memory_max_mib = memory_max_mib
                 try:
-                    await shell.arm_deadline(timeout_seconds)
-                    async with asyncio.timeout(timeout_seconds):
-                        exit_code, cwd = await shell.execute(out)
-                    shell.workdir = Path(cwd)
-                    if exit_code:
-                        status = 'failed'
-                except TimeoutError:
-                    status, lost = 'timeout', 'execution deadline exceeded'
-                except (EOFError, ConnectionError, asyncio.IncompleteReadError) as error:
-                    status, lost = 'failed', str(error) or 'Bash exited'
-                except asyncio.CancelledError:
-                    status, lost = 'cancelled', 'execution cancelled'
-                    raise
-                except Exception:
-                    status, lost = 'failed', 'execution control failed'
-                    raise
-                finally:
+                    await shell.start()
+                except BaseException:
+                    if starting:
+                        shell.workdir, shell.memory_max_mib = prev_workdir, prev_memory
                     with anyio.CancelScope(shield=True):
-                        after, accounting_error = await snapshot(shell.env, unit)
-                        if lost and status == 'failed':
-                            code = counter(after, 'ExecMainStatus')
-                            if after.get('ExecMainCode') in ('2', '3') and code is not None:
-                                code = -code
-                            exit_code = code if after.get('ExecMainCode') != '0' else None
-                            if after.get('Result') == 'timeout':
-                                status = 'timeout'
-                        cleanup_error = None
-                        if not lost:
-                            cleanup_error = await shell.idle()
-                            if cleanup_error:
-                                lost = 'could not clear execution deadline'
-                        if lost:
-                            assert shell.runtime is not None
-                            shell.lost = lost
-                            systemd_log = out / 'systemd.log'
-                            systemd_log.write_text(
-                                (shell.runtime / 'systemd.log').read_text() +
-                                (shell.runtime / 'startup.log').read_text() +
-                                json.dumps(after, indent=2))
-                            data['systemd_log_path'] = str(systemd_log)
-                            cleanup_error = await shell.close() or cleanup_error
-                        tail, count, truncated = output_tail(log, max_output_tokens)
-                        current_workdir = str(shell.workdir)
-                        data.update(status=status, exit_code=exit_code, state_lost=lost,
-                                    elapsed_seconds=round(time.monotonic() - started, 3),
-                                    **metrics(before, after), output_tail=tail,
-                                    output_tokens=count, output_truncated=truncated,
-                                    workdir=current_workdir,
-                                    workdir_changed=current_workdir != shell.reported_workdir,
-                                    scratch_changed=ref != shell.reported_scratch_ref,
-                                    accounting_error=accounting_error,
-                                    cleanup_error=cleanup_error, unit_result=after.get('Result'),
-                                    properties=after, timeout_seconds=timeout_seconds,
-                                    memory_max_bytes=counter(after, 'MemoryMax'),
-                                    memory_swap_max_bytes=counter(after, 'MemorySwapMax'),
-                                    control_group=after.get('ControlGroup'),
-                                    output_bytes=log.stat().st_size, output_token_encoding='o200k_base')
-                        data['suggestion'] = state.suggestion(cmd, str(work or shell.workdir), 'bash')
-                        pending = out / 'result.pending'
-                        pending.write_text(json.dumps(data, ensure_ascii=False, indent=2))
-                        pending.replace(out / 'result.json')
-                shell.reported_workdir = str(shell.workdir)
-                shell.reported_scratch_ref = ref
-                return reply(ctx, summarize(data))
+                        await shell.close()
+                    raise
+                before = await shell.limits(memory_max_mib)
+                unit = shell.unit
+                assert unit is not None
+                started = time.monotonic()
+                arguments = dict(cmd=cmd, workdir=workdir, scratch_ref=ref,
+                                 max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
+                                 memory_max_mib=shell.memory_max_mib)
+                out = state.accept(arguments, logs, dict(scratch_ref=ref, unit=shell.unit,
+                                                        started=started, before=before))
+                accepted = True
+                shell.scratch_ref = ref
+                with (out / 'active.lock').open('wb') as owner:
+                    fcntl.flock(owner, fcntl.LOCK_EX)
+                    log = out / 'output.log'
+                    log.touch()
+                    (out / 'command.bash').write_text(command_source(cmd, work, logs))
+                    data: dict = dict(run_ref=out.name.removeprefix('blocking-shell-'),
+                                state='finished', scratch_ref=ref, unit=shell.unit,
+                                log_path=str(log), result_path=str(out / 'result.json'),
+                                systemd_log_path=None, arguments=arguments)
+                    status, exit_code, lost = 'completed', None, None
+                    try:
+                        await shell.arm_deadline(timeout_seconds)
+                        async with asyncio.timeout(timeout_seconds):
+                            exit_code, cwd = await shell.execute(out)
+                        shell.workdir = Path(cwd)
+                        if exit_code:
+                            status = 'failed'
+                    except TimeoutError:
+                        status, lost = 'timeout', 'execution deadline exceeded'
+                    except (EOFError, ConnectionError, asyncio.IncompleteReadError) as error:
+                        status, lost = 'failed', str(error) or 'Bash exited'
+                    except asyncio.CancelledError:
+                        status, lost = 'cancelled', 'execution cancelled'
+                        raise
+                    except Exception:
+                        status, lost = 'failed', 'execution control failed'
+                        raise
+                    finally:
+                        with anyio.CancelScope(shield=True):
+                            after, accounting_error = await snapshot(shell.env, unit)
+                            if lost and status == 'failed':
+                                code = counter(after, 'ExecMainStatus')
+                                if after.get('ExecMainCode') in ('2', '3') and code is not None:
+                                    code = -code
+                                exit_code = code if after.get('ExecMainCode') != '0' else None
+                                if after.get('Result') == 'timeout':
+                                    status = 'timeout'
+                            cleanup_error = None
+                            if not lost:
+                                cleanup_error = await shell.idle()
+                                if cleanup_error:
+                                    lost = 'could not clear execution deadline'
+                            if lost:
+                                assert shell.runtime is not None
+                                shell.lost = lost
+                                systemd_log = out / 'systemd.log'
+                                systemd_log.write_text(
+                                    (shell.runtime / 'systemd.log').read_text() +
+                                    (shell.runtime / 'startup.log').read_text() +
+                                    json.dumps(after, indent=2))
+                                data['systemd_log_path'] = str(systemd_log)
+                                cleanup_error = await shell.close() or cleanup_error
+                            tail, count, truncated = output_tail(log, max_output_tokens)
+                            current_workdir = str(shell.workdir)
+                            data.update(status=status, exit_code=exit_code, state_lost=lost,
+                                        elapsed_seconds=round(time.monotonic() - started, 3),
+                                        **metrics(before, after), output_tail=tail,
+                                        output_tokens=count, output_truncated=truncated,
+                                        workdir=current_workdir,
+                                        workdir_changed=current_workdir != shell.reported_workdir,
+                                        scratch_changed=ref != shell.reported_scratch_ref,
+                                        accounting_error=accounting_error,
+                                        cleanup_error=cleanup_error, unit_result=after.get('Result'),
+                                        properties=after, timeout_seconds=timeout_seconds,
+                                        memory_max_bytes=counter(after, 'MemoryMax'),
+                                        memory_swap_max_bytes=counter(after, 'MemorySwapMax'),
+                                        control_group=after.get('ControlGroup'),
+                                        output_bytes=log.stat().st_size, output_token_encoding='o200k_base')
+                            data['suggestion'] = state.suggestion(cmd, str(work or shell.workdir), 'bash')
+                            pending = out / 'result.pending'
+                            pending.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+                            pending.replace(out / 'result.json')
+                    shell.reported_workdir = str(shell.workdir)
+                    shell.reported_scratch_ref = ref
+                    return reply(ctx, summarize(data))
+        finally:
+            if created_ref is not None and not accepted:
+                ScratchSpace(session=state.session).delete([created_ref])
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
@@ -452,7 +501,7 @@ async def reset(
     state = session_state(ctx)
     shell = session_shell(ctx, state)
     async with shell.lock:
-        work = work_directory(workdir, DEFAULT_WORKDIR) if workdir is not None else shell.workdir
+        work = work_directory(workdir, None) if workdir is not None else shell.workdir
         assert work is not None
         if not work.is_dir():
             raise ValueError('workdir must be an existing absolute directory')

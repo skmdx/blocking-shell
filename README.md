@@ -19,7 +19,9 @@ codex plugin add blocking-shell@blocking-shell
 
 ## 使い方
 
-状態の引き継ぎが必要な連続処理や長時間のビルド・試験に使い、通常のシェルや限定読取りで済む短い`sed`/`cat`/`rg`の連続実行には使わない。
+長時間のビルド・試験・既存プロセスの非ポーリング待機、および変数・関数・`source`済み環境・作業ディレクトリを本当に引き継ぐ連続処理に使う。
+単発のファイル閲覧・短い検査や、出力が長くなり先頭が`output_truncated`で落ちる連結コマンドには通常シェルや限定読取りを使い、大出力になる長時間実行では`max_output_tokens`や`log_path`・`result(detail=true)`参照を適切に使い分ける。
+シェル`sleep`によるタイマー・ロック解放待ちは行わず、既存OSプロセスの終了待ちには`tail --pid=PID -f /dev/null`を使う。
 通常は`run(cmd=...)`だけでよい。30秒を超える処理では
 `run(cmd="make", timeout_seconds=600)`のように実行ごとに制限時間を指定する。
 
@@ -43,12 +45,15 @@ aliasを使う場合は`shopt -s expand_aliases`を設定する。
 
 既存のScratchを使う場合は、最初の`run`と保存先を切り替えるときだけ`scratch_ref`を指定する。
 `run`で省略すると、同じ会話で最後に受け付けた実行の保存先を再利用する。`reset`やサーバー再起動後も同様。
-初回の省略時や保存先の削除後は新しい保存先を自動作成する。
+初回の省略時や保存先の削除後は、会話所有のScratchを自動作成する（受理前に検証失敗した呼び出しの自動作成分は即座に回収する）。
 `rerun`は元の実行の保存先を使う。変更する場合や削除済みの場合は`scratch_ref`で指定する。
 
 保存先は毎回`SCRATCH_DIR`としてexportする。`run`の`workdir`は実行前の明示的なcdで、
-`workdir="$SCRATCH_DIR"`とその配下も指定できる。保存先が不要になったら作業ディレクトリを外へ移し、
-結果の`scratch_ref`をScratchの`delete`へ渡す。実行中はleaseにより削除を防ぐ。
+`workdir="$SCRATCH_DIR"`とその配下も指定できる。明示指定・自動作成のいずれのScratchも会話所有であり、
+`output.log`・`result.json`・再起動後の`result()`復旧・`$SCRATCH_DIR`の成果物を保持するため、
+`reset`やサーバー終了では自動削除しない（実行中のみ共有leaseを保持する）。
+稼働中`blocking-shell`自身の`$SCRATCH_DIR`を作業途中で削除しないこと（削除すると過去の`result`・`log_path`・`rerun`が失効し、次回`run`で新しいScratchが自動作成される。また`cwd`が削除済みScratch配下にあった場合、次回`run`は既存`workdir`指定か`reset(workdir=...)`を要求して安全に失敗する）。
+片付けはゴール実行では完了フックが自動で行う。非ゴール会話では、すべての`blocking-shell`実行とログ参照・成果物退避が終わった最後に一度だけ`scratch.delete`で削除する（シェルを使い続ける場合は先に`cwd`を外へ移し、削除済みrefへ二重実行しない）。
 
 初期作業ディレクトリと一時保存先のルートは、サーバー起動時に存在しなければ作成する。
 保存先のルートは`SCRATCH_ROOT`、未指定なら初期作業ディレクトリ下の`tmp`。
@@ -69,7 +74,7 @@ Bashの内部通信領域もこのルートを使い、`SCRATCH_ROOT`指定時�
 タイムアウト、キャンセル、OOMではcgroup全体（`KillMode=control-group`）を停止して`state_lost`を返し、再開には`reset`が必要。
 Bashの起動設定を変更する場合もresetを使う。省略したreset設定は現在のcwd・login・メモリ制限を保持する。
 MCPサーバーの再起動はBash状態を失う。会話の圧縮だけなら、サーバーが存続している限り保持する。
-削除済みのcwdからresetする場合は既存の`workdir`を指定する。
+削除済みのcwdから`run`や`reset`を呼ぶ場合は既存の`workdir`（`run`では`workdir="$SCRATCH_DIR"`も可）を指定する。`run`は検証失敗で生存中のBash状態を失わない。
 
 Codexへの応答はMCPの`structuredContent`に一度だけ置き、`content`は空にする（Antigravityなどテキスト専用ホストへはコンパクトJSONで返す）。
 完了済み応答では`state`を省略し、正常完了では`status`も省略する（失敗・タイムアウト・キャンセル時のみ`status`を返す）。
@@ -114,6 +119,7 @@ TMPDIRを既存の一時保存先に設定して実行する。実MCP通信とsy
 ```sh
 uv run --script plugins/blocking-shell/tests/test_startup.py
 uv run --script plugins/blocking-shell/tests/test_repl.py
+uv run --script plugins/blocking-shell/tests/test_lifecycle.py
 uv run --script plugins/blocking-shell/tests/test_thread_env.py
 uv run --script plugins/blocking-shell/tests/test_recovery.py
 uv run --script plugins/blocking-shell/tests/test_history.py

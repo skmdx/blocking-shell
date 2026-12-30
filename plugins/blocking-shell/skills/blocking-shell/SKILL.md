@@ -1,13 +1,19 @@
 ---
 name: blocking-shell
-description: Reuse Bash variables, functions and cwd across blocking MCP calls. Use for successive shell snippets and long builds or tests without polling.
+description: Wait for long builds, tests, or OS processes in one blocking MCP call without polling, and reuse persistent Bash state (variables, functions, sourced env, cwd) when steps genuinely share shell state. Do not use for one-off checks, short file reads, or sleep timers.
 ---
 
 ## Run in the persistent Bash
 
-Call `run` directly, outside code-mode cells, for authorized stateful shell work
-and long builds, tests or waits. Avoid chaining short read-only `sed`/`cat`/`rg`
-inspections into `blocking-shell` when ordinary shell or targeted reads suffice.
+Call `run` directly, outside code-mode cells, for **long builds, tests, or
+non-polling process waits**, and for **multi-step shell work that genuinely
+shares persistent state** (sourced environments, variables, functions, `cwd`).
+Do **not** use `blocking-shell` for one-off file reads, short single-file
+inspections/checks, or chained commands whose combined output exceeds the tail
+budget and drops leading lines (`output_truncated`)—use the ordinary shell or
+targeted reads for short checks instead. When a legitimately long `blocking-shell`
+run produces large output, raise `max_output_tokens` intentionally or read the
+returned `log_path` / `result(detail=true)` once instead of re-running.
 Usually pass only `cmd`. The default timeout is 30 seconds per call; for work
 that may exceed 30 seconds, announce it first and set `timeout_seconds`
 explicitly (1 to 86400 seconds). The call waits for completion.
@@ -27,11 +33,29 @@ The initial cwd and scratch root are created if missing; explicit workdir must e
 
 Pass `scratch_ref` once to select existing storage or switch directories.
 Omit it on later `run` calls in this conversation, even after `reset` or a server restart.
-Without a selection or after deletion, `run` creates storage automatically.
-`SCRATCH_DIR` is exported on every call.
-`workdir="$SCRATCH_DIR"` and its subdirectories are supported.
-Use the returned scratch_ref with Scratch delete when logs are no longer needed.
-An active execution holds a lease. Move cwd out of storage before deleting it.
+Without a selection or after deletion, `run` creates a conversation-owned Scratch
+directory automatically (rejected calls before acceptance roll back any newly
+created Scratch and leave state unchanged). `SCRATCH_DIR` is exported on every
+call, and `workdir="$SCRATCH_DIR"` (and its subdirectories) are supported.
+
+Scratch storage—whether passed via `scratch_ref` or auto-created by
+`blocking-shell`—belongs to the conversation, not to an individual server process.
+`blocking-shell` holds a shared lease only while `run` or `result` is actively
+executing, and never deletes Scratch on `reset` or server shutdown so
+`output.log`, `result.json`, `result()` crash/restart recovery, `rerun()`, and
+`$SCRATCH_DIR` files remain intact.
+
+- **Do not delete the active `blocking-shell`'s `$SCRATCH_DIR` mid-task**:
+  deleting it expires earlier `result()` / `log_path` / `rerun()` records, forces
+  a new Scratch allocation on the next `run`, and leaves a shell whose `cwd` was
+  inside `$SCRATCH_DIR` unable to run without an explicit existing `workdir`
+  (such as `workdir="$SCRATCH_DIR"` or an absolute path) or `reset(workdir=...)`.
+- **End-of-task cleanup**: in goal sessions, `scratch`'s goal-completion hooks
+  clean up conversation Scratch automatically; do not manually delete mid-turn.
+  In non-goal sessions, once all `blocking-shell` runs, `log_path`/`result`
+  reads, and artifact exports are finished, move `cwd` out of `$SCRATCH_DIR` if
+  the shell will remain in use, then call `scratch.delete` **once** (do not
+  repeat `scratch.delete` on an already retired ref).
 
 ## Assess and recover
 
@@ -57,8 +81,10 @@ Ordinary nonzero exit status retains state. Shell exit (including exec or errexi
 timeout, cancellation and OOM stop the entire cgroup (`KillMode=control-group`)
 and lose state. After `state_lost`, call `reset` and restore only needed setup.
 Reset stops descendants and clears Bash state, retaining omitted cwd/login/memory
-settings and all saved results. Invalid paths do not discard a live shell. Server
-restart loses Bash state; compaction alone does not.
+settings and all saved results. Invalid paths or a deleted/unlinked current
+`workdir` fail cleanly before execution without discarding a live shell (pass an
+existing `workdir`, including `workdir="$SCRATCH_DIR"`, or `reset(workdir=...)`).
+Server restart loses Bash state; compaction alone does not.
 
 After a lost response, use result() before deciding to repeat side effects.
 Omit run_ref for the last accepted execution; pass detail=true to fetch
@@ -82,8 +108,10 @@ them.
 
 ## Wait for an already running command
 
-One run call with `tail --pid=PID -f /dev/null` (GNU tail) can wait for an existing
-OS process without polling. Use the actual process PID, not an exec session ID
-or persistent shell PID. Then read the original session's output once.
-The wait's success confirms only that the PID vanished; its limits and resource
-statistics apply to the waiting process, not the original work.
+**Never use shell `sleep` in `blocking-shell` as a timer, countdown, or
+lock-release wait.** To wait for an existing OS process without polling, run a
+single call with GNU `tail --pid=PID -f /dev/null` (using the actual OS process
+PID, not an exec session ID or persistent shell PID), then read the original
+session's output once. The wait's success confirms only that the PID vanished;
+its limits and resource statistics apply to the waiting process, not the
+original work.

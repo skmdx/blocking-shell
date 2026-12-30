@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import sys
 import tempfile
 import tomllib
@@ -118,6 +119,23 @@ class ShellSession:
         self.env: dict[str, str] = {}
         self.pid: int | None = None
         self.deadline: str | None = None
+
+    def cwd_exists(self) -> bool:
+        try:
+            work_stat = self.workdir.stat()
+        except OSError:
+            return False
+        if not stat.S_ISDIR(work_stat.st_mode):
+            return False
+        if self.unit and self.pid is not None:
+            try:
+                cwd_stat = os.stat(f'/proc/{self.pid}/cwd')
+            except OSError:
+                return True
+            if cwd_stat.st_nlink == 0 or (cwd_stat.st_dev, cwd_stat.st_ino) != (
+                    work_stat.st_dev, work_stat.st_ino):
+                return False
+        return True
 
     async def start(self):
         if self.lost:
@@ -244,35 +262,69 @@ class ShellSession:
             pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
 
+    async def _stop_unit(self, unit: str) -> str | None:
+        code, text = await control(self.env, 'stop', unit)
+        if not code:
+            return None
+        props, show_error = await snapshot(self.env, unit)
+        if not show_error and props.get('LoadState') == 'not-found':
+            return None
+        return text.strip() or show_error or f'failed to stop {unit}'
+
     async def idle(self) -> str | None:
         if not self.deadline:
             return None
-        code, output = await control(self.env, 'stop', self.deadline + '.timer')
-        await control(self.env, 'stop', self.deadline + '.service')
-        self.deadline = None
-        return output.strip() if code else None
+        deadline = self.deadline
+        timer_error = await self._stop_unit(deadline + '.timer')
+        service_error = await self._stop_unit(deadline + '.service')
+        error = timer_error or service_error
+        if error is None:
+            self.deadline = None
+        return error
 
     async def close(self) -> str | None:
-        error = await self.idle()
+        errors: list[str] = []
+        idle_error = await self.idle()
+        if idle_error:
+            errors.append(idle_error)
         if self.unit:
-            code, text = await control(self.env, 'stop', self.unit)
-            if code:
-                return text.strip()
-            await control(self.env, 'reset-failed', self.unit)
+            unit_error = await self._stop_unit(self.unit)
+            if unit_error:
+                errors.append(unit_error)
+            else:
+                await control(self.env, 'reset-failed', self.unit)
+                self.unit = None
         if self.pidfd is not None:
             asyncio.get_running_loop().remove_reader(self.pidfd)
             os.close(self.pidfd)
             self.pidfd = None
-        if self.writer:
+        if self.writer is not None:
             self.writer.close()
-            await self.writer.wait_closed()
-        if self.listener:
-            await self.listener.wait_closed()
+            try:
+                await self.writer.wait_closed()
+            except OSError:
+                pass
+            self.writer = None
+        self.reader = None
+        self.dead = None
+        self.pid = None
+        if self.listener is not None:
+            self.listener.close()
+            try:
+                await self.listener.wait_closed()
+            except OSError:
+                pass
             self.listener = None
-        if self.runtime:
-            shutil.rmtree(self.runtime)
-        self.unit = self.runtime = self.writer = self.reader = self.dead = None
-        return error
+        if self.runtime is not None:
+            try:
+                shutil.rmtree(self.runtime)
+            except FileNotFoundError:
+                self.runtime = None
+            except OSError as exc:
+                errors.append(str(exc))
+            else:
+                self.runtime = None
+        return '; '.join(errors) if errors else None
 
 
 def command_source(cmd: str, workdir: Path | None, scratch: Path) -> str:
